@@ -1,0 +1,27 @@
+# S5 camera DDA — ревью интеграции стенда
+
+24.11.2026. Ревьюер: `camera_dda_review`.
+
+**LGTM по исходникам стенда. Блокирующих дефектов интеграции не найдено. Численная приёмка требует независимого Fraction-разбора actual CPU/GPU packets; этот gate выполняется отдельно.** Ревьюер не запускал сборки, native header или GPU. Core DDA не менялся; его предыдущий source review сохраняет силу.
+
+Прочитаны `camera_dda_trace.hlsli`, `camera_dda_fixture.h`, `camera_dda_cs.hlsl`, `camera_dda_bench.cpp`, `test_camera_dda.cpp`, оба CMakeLists, `compute_readback.cpp/.h`, генератор oracle, cases/coverage/include. Изменён только настоящий отчёт.
+
+| Проверка | Вывод |
+| --- | --- |
+| Формат input/output | CPU input содержит ровно 16 uint32/64 bytes; HLSL offsets соответствуют O,D,near,far,lower,upper,pitch. Constants после injected firstLane идут в порядке caseCount,traceCapacity. Packet — 16 header + 24 слова на segment; фактическая capacity=12 даёт 304 слова. Для 196 rays output=238336 bytes, ниже 2 MiB guard. |
+| Границы packet | На segment используются offsets 0…23: index/lower 0…5, masks 6…7, entry 8…13, exit 14…19, progress/status/reason/magic 20…23. Нет пересечений записей; следующий packet начинается через 304 слова. Запись ограничена count<capacity. При исчерпании capacity остающийся Active помечается overflow=1, а не маскируется Done/Miss. |
+| Инициализация | CPU vector и input value-initialized. GPU явно пишет весь header, каждый фактический segment и оставшийся tail. Reserved words 13…15 нулевые и проверяются; необработанные lanes отсекаются до чтения input. Seeded readback поэтому не может скрыть незаписанный tail. |
+| Terminal identity | Сравнение охватывает все именованные поля state, включая ray/grid, counts/index, cell_lower, statuses/counters/masks и все event поля. Doubles сравниваются побитно, включая знак нуля; padding C++ struct не участвует. advance(terminal) проверяется на обоих backend. |
+| Header/refusals | Verify проверяет begin/terminal status+reason, trace count, segments, очищенные masks, overflow, identity, case index, magic/reserved и нулевой tail. Valid grid bound=UINT_MAX проверяется как законное значение. Частично вычисленный bound для InvalidRay/Grid намеренно не сравнивается с sentinel из oracle; полноценный CPU/GPU packet parity его всё равно сравнивает. |
+| Integer arithmetic | При текущем generated corpus все input/output offsets и products помещаются uint32 с большим запасом. Host output size считается в size_t до readback budget check. Signed cell lower передаётся через bitcast/asint, без численного float преобразования. Segment offset/count проверяются в uint64 перед обращением к expected array. |
+| HLSL/FP | Shared trace helpers используют поддерживаемые scalar double bitcasts и field/array comparisons. HLSL не включает C++ fixture/inc; capacity передаётся runtime constant. DXC dependency chain содержит trace, DDA, event headers; compilation flags сохраняют `-Ges -Gis -O3 -WX`. Bench получает `/fp:strict`; shared event функции дополнительно защищены собственными MSVC FP pragmas. Фактический DXC/C++ build проверяет root. |
+| Hardware harness | FP64 capability проверяется до dispatch. CPU oracle failure запрещает GPU запуск. По одной группе, существующие guarded queue и duty/wall/fence limits сохраняются; CTest использует общий `sdf_gpu` lock/TIMEOUT20. Guard и limits не расширены. |
+| CPU tests | Corpus проверяет trace, endpoints witnesses, masks, bound, terminal outcomes и packet padding. Отдельный controlled state injection достигает SegmentBudget и проверяет его terminal identity; он не выдаётся за геометрический случай. |
+
+Oracle не повторяет next-boundary DDA: exact closed-AABB intersections сортируются и фильтруются по rational midpoint ownership. Для огромных grids candidate projection включает все AABB, чьи замкнутые осевые проекции пересекаются с лучом; затем используется тот же независимый AABB slab, без binary search/шага через грани. Point-only и stationary duplicates явно исключаются. Все шесть face bits, negative zero/subnormal, exact ties, identical enclosures, pitch7/child, UINT_MAX и bound overflow присутствуют.
+
+Read-only `make_camera_dda_cases.py --check` прошёл: **196 cases, 256 segments**, JSON SHA-256 `7f4c4e5a50702e39100fadd2dc7e8270fa2a2e06bef2d08ec5d9f3c4840d2955`. Отдельный краткий Python check заново декодировал все 512 endpoint descriptors через `struct.unpack`/Fraction, проверил их равенство t0/t1, cell_lower=index×pitch+lower и обе face masks. PASS. Это проверка ожидаемых данных, не actual GPU output.
+
+**Граница независимости:** C++ `verify()` сравнивает emitted event и oracle witness тем же frozen `camera_event_compare`. Он опирается на уже проверенный event foundation и не заменяет независимый разбор actual packet doubles. Требуемый завершающий checker должен декодировать numerator_hi, numerator_lo, denominator как exact Fraction, потребовать конечность/положительный denominator и сравнить `(hi+lo)/denominator` с cases.json отдельно для CPU и GPU; дополнительно проверить inputs, header/trace/tail. Root сообщил, что этот checker выполняет `camera_dda_oracle`. Его результат не входит в данный source-review и должен быть приложен отдельно вместе с runtime JSON.
+
+Ограничение покрытия: controlled SegmentBudget есть в CPU test, но не в GPU corpus; ArithmeticContract/Ownership/Nonprogress также не заявляются как выполненные GPU ветки. Корректные входы не должны естественно достигать этих нарушений контракта. Этот отчёт не утверждает full branch coverage, performance gate или готовность camera renderer.

@@ -1,0 +1,347 @@
+<!doctype html>
+<html lang="ru">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>Voxel Clay CAD — прототип</title>
+    <link rel="stylesheet" href="/src/style.css" />
+  </head>
+  <body>
+    <div id="app">
+      <header class="topbar">
+        <div class="brand"><span class="brand-mark">VC</span><span>Voxel Clay</span></div>
+
+        <label class="field">Инструмент
+          <select id="tool">
+            <option value="clay">Clay — добавить</option>
+            <option value="carve">Carve — вырезать</option>
+            <option value="smooth">Smooth — сгладить</option>
+            <option value="inflate">Inflate — раздуть</option>
+            <option value="flatten">Flatten — выровнять плоскостью</option>
+            <option value="warp">Warp — тянуть</option>
+            <option value="elastic">Elastic — тянуть с объёмом</option>
+            <option value="crease">Crease — складка</option>
+            <option value="buildup">Buildup — нарастить</option>
+            <option value="paint">Paint — красить</option>
+            <option value="tube">Tube — трубка</option>
+            <option value="lathe">Lathe — вращение</option>
+            <option value="panel">Panel — панель</option>
+            <option value="stamp">Stamp — штамп</option>
+            <option value="mask">Mask — защитить</option>
+            <option value="unmask">Unmask — снять маску</option>
+            <option value="select">Select — выбор</option>
+          </select>
+        </label>
+
+        <label class="field" title="Кривая давления">Кривая
+          <select id="curvePreset">
+            <option value="organic">Organic</option>
+            <option value="hard">Hard Surface</option>
+          </select>
+        </label>
+
+        <label class="field" title="Цель вращения">Вращение
+          <select id="orbitTarget">
+            <option value="camera">Camera</option>
+            <option value="object">Object</option>
+          </select>
+        </label>
+
+        <button id="connectPen" class="btn" title="Подключить перо Wacom (WebHID)">Перо</button>
+        <button id="connect3d" class="btn" title="Подключить 3D-мышь SpaceNavigator">3D-мышь</button>
+        <label class="check" title="Инверсия вращения"><input id="orbitInvert" type="checkbox" /> Инверсия</label>
+        <label class="check" title="Лепка мышью"><input id="allowMouseSculpt" type="checkbox" /> Мышь</label>
+        <label class="check" title="Показывать микровоксели"><input id="voxelDebug" type="checkbox" /> Воксели</label>
+        <label class="check" title="Рабочая плоскость: перо лепит в пустоте на ней, глубина — [ и ]"><input id="workPlane" type="checkbox" checked /> Плоскость</label>
+        <label class="check"><input id="skeletonVisible" type="checkbox" checked /> Скелет</label>
+
+        <div class="spacer"></div>
+
+        <div class="topbar-actions">
+          <button id="undo" class="btn" title="Отменить (Ctrl+Z)">↶</button>
+          <button id="redo" class="btn" title="Повторить (Ctrl+Y)">↷</button>
+          <button id="newProject" class="btn" title="Новый документ: одна деталь и шар глины. Демо-фигура вернётся по F5">Новый</button>
+          <button id="save" class="btn">Save</button>
+          <button id="load" class="btn">Load</button>
+          <button id="export" class="btn" title="Экспорт OBJ">OBJ</button>
+          <button id="exportGlb" class="btn" title="Экспорт в glTF binary: нормали и цвета вершин в одном файле, готов для Blender / Substance / game engine">GLB</button>
+        </div>
+        <input id="fileInput" type="file" accept="application/json" hidden />
+      </header>
+
+      <main class="workspace">
+        <aside class="panel left">
+          <div class="panel-head">
+            <span>Иерархия</span>
+            <button id="exitZone" class="mini" hidden>↑ Наверх</button>
+          </div>
+          <div id="breadcrumb" class="breadcrumb">Root</div>
+          <div id="tree" class="tree"></div>
+          <div class="panel-head">Примитивы</div>
+          <div class="primitive-grid">
+            <button data-place="tube" class="prim">Трубка</button>
+            <button data-stack="disc" class="prim" title="Цилиндр со скруглённой кромкой: ступицы, оси, поршни">Цилиндр</button>
+            <button data-stack="seam" class="prim" title="Шов: тонкая плита, которая режет канавку между деталями">Шов</button>
+            <button data-place="lathe" class="prim">Тело вращения</button>
+            <button data-place="panel" class="prim">Панель</button>
+            <button data-place="mirror" class="prim">Зеркало X</button>
+            <button data-stamp="gear" class="prim">Шестерня</button>
+            <button data-stamp="vent" class="prim">Вентиляция</button>
+            <button data-stamp="rivet" class="prim">Заклёпка</button>
+            <button data-stamp="greeble" class="prim">Грибль</button>
+          </div>
+          <div class="panel-head">Существо</div>
+          <div class="creature-panel">
+            <label class="field">Шаблон
+              <select id="creatureTemplate">
+                <option value="gibbon">Мех-гиббон</option>
+                <option value="human">Человек</option>
+                <option value="quadruped">Зверь</option>
+                <option value="spider">Паук</option>
+                <option value="octopus">Спрут</option>
+                <option value="snake">Змея</option>
+                <option value="weird">Странное</option>
+              </select>
+            </label>
+            <label class="field" title="Без сети: шаблон и признаки — рога, уши, горб, длинные руки">Описание
+              <input id="creaturePrompt" type="text" placeholder="гиббон, рога, длинные руки" />
+            </label>
+            <div class="reference-actions">
+              <button id="creatureBuild" class="mini">Собрать</button>
+              <button id="creatureWeird" class="mini">Странное</button>
+              <button id="creatureSkin" class="mini" title="Слить звенья в одну оболочку и привязать её к костям">Автоскин</button>
+            </div>
+            <div class="creature-pose">
+              <select id="creatureBone" title="Кость для позы"></select>
+              <select id="creatureAxis" title="Ось поворота">
+                <option value="x">X — наклон</option>
+                <option value="y">Y — поворот</option>
+                <option value="z">Z — бок</option>
+              </select>
+            </div>
+            <input id="creaturePose" type="range" min="-90" max="90" step="5" value="0" title="Поворот ветки, градусы" />
+            <div class="reference-actions">
+              <button id="poseRest" class="mini">Исходная</button>
+              <button id="poseGibbon" class="mini">Гиббон</button>
+              <button id="poseReach" class="mini">Потянуться</button>
+            </div>
+            <div id="creatureProportions" class="creature-proportions"></div>
+            <div id="creatureNote" class="hint">Граф суставов → скин → лепка → поза</div>
+          </div>
+          <div class="panel-head">Слои</div>
+          <div id="layers" class="layers"></div>
+          <button id="addLayer" class="mini">+ Новый слой</button>
+
+          <div class="panel-head">Референс</div>
+          <div class="reference-panel">
+            <input id="referenceFile" type="file" accept="image/*" hidden />
+            <div class="reference-actions">
+              <button id="referenceLoad" class="mini">Загрузить картинку</button>
+              <button id="referenceClear" class="mini" hidden>Убрать</button>
+            </div>
+            <label class="check"><input id="referenceShow" type="checkbox" checked /> Показывать</label>
+            <label class="field">Плоскость
+              <select id="referenceAxis">
+                <option value="front">Спереди — XY</option>
+                <option value="side">Сбоку — ZY</option>
+                <option value="top">Сверху — XZ</option>
+              </select>
+            </label>
+            <label class="field" title="Калибровка: сколько единиц модели в ширине картинки. Высота считается по пропорциям">Ширина, ед.
+              <input id="referenceWidth" type="number" min="0.05" max="20" step="0.05" value="1" />
+            </label>
+            <label class="field" title="Сдвиг плоскости вдоль нормали: за модель или перед ней">Глубина
+              <input id="referenceDepth" type="range" min="-4" max="4" step="0.05" value="-1.2" />
+            </label>
+            <label class="field">Прозрачность
+              <input id="referenceOpacity" type="range" min="0.05" max="1" step="0.05" value="0.6" />
+            </label>
+            <button id="referenceFrame" class="mini">Кадр по образцу</button>
+          </div>
+
+          <div class="hint">Enter — завершить трубку · Esc — выйти из зоны</div>
+        </aside>
+
+        <section id="viewport" class="viewport">
+          <div id="radial" class="radial" hidden></div>
+          <div id="actionsMenu" class="actions-menu" hidden></div>
+          <div id="brushOverlay" class="brush-overlay" hidden><span id="brushOverlayLabel"></span></div>
+          <div class="pressure-box">
+            <div class="pressure-label">Давление пера <span id="pressureText">0.00</span></div>
+            <div class="pressure-track"><div id="pressureBar"></div></div>
+            <div class="pressure-sub" id="deviceText">Мышь / клавиатура</div>
+            <div class="hid-diag" id="hidDiag">HID: не подключено</div>
+            <div class="pressure-sub" id="sculptDiag">Штрих: нет</div>
+          </div>
+          <div id="status" class="status"></div>
+
+          <div class="stage-bar" id="stageBar">
+            <button class="stage-btn" data-stage="block" title="1. Блокинг — крупные массы коробкой">1 Блокинг</button>
+            <button class="stage-btn" data-stage="form" title="2. Форма — тянуть, сглаживать, наращивать">2 Форма</button>
+            <button class="stage-btn" data-stage="detail" title="3. Детали — канавки, фаски, панели">3 Детали</button>
+            <button class="stage-btn" data-stage="paint" title="4. Краска — цвет по форме">4 Краска</button>
+            <button class="stage-btn" data-stage="show" title="5. Подача — подставки, линейка вариантов">5 Подача</button>
+            <div class="stage-hint" id="stageHint">Начните с блокинга: коробка, крупный радиус, жёсткий спад</div>
+          </div>
+
+          <div class="viewport-bar">
+            <div class="vb-group" title="Гизмо: тяните конус по оси, кольцо — поворот, куб — масштаб">
+              <button class="vb-btn" data-gizmo="translate" title="Перемещение (G)">✥</button>
+              <button class="vb-btn" data-gizmo="rotate" title="Поворот (R)">⟳</button>
+              <button class="vb-btn" data-gizmo="scale" title="Масштаб (E)">⤢</button>
+            </div>
+            <div class="vb-group">
+              <button id="gizmoSpace" class="vb-btn wide" title="Ориентация гизмо: локальная (объекта) или глобальная (мира)">Локально</button>
+            </div>
+            <div class="vb-group">
+              <button id="qaPrimitive" class="vb-btn wide" title="Добавить примитив в стек (ПКМ — меню действий)">＋ Примитив</button>
+              <button id="qaDuplicate" class="vb-btn" title="Дублировать примитив (Ctrl+D)">⧉</button>
+              <button id="qaDelete" class="vb-btn" title="Удалить примитив (Delete)">✕</button>
+              <button id="qaBake" class="vb-btn wide" title="Запечь узел в глину и освободить стек">Запечь</button>
+            </div>
+            <div class="vb-group" title="Деталь как отдельный объект: копия, ряд вариантов, подставки">
+              <button id="qaNodeDuplicate" class="vb-btn wide" title="Дублировать деталь со всеми подобъектами (Ctrl+Shift+D)">⧉ Деталь</button>
+              <button id="qaAddDetail" class="vb-btn wide" title="Новая деталь в точке рабочей плоскости (N)">＋ Деталь</button>
+              <button id="qaCompare" class="vb-btn wide" title="Сравнить варианты по фиксированной рубрике и оставить лучший">Сравнить</button>
+              <button id="qaLineup" class="vb-btn wide" title="Разложить варианты детали в ряд на подставках">В ряд</button>
+              <button id="qaPlates" class="vb-btn wide" title="Подставки под деталями, как на подаче в видео">Подставки</button>
+            </div>
+          </div>
+        </section>
+
+        <aside class="panel right">
+          <div class="panel-head">Свойства узла</div>
+          <div id="properties" class="properties"></div>
+
+          <div class="panel-head">Точное позиционирование</div>
+          <div id="precision" class="precision"></div>
+
+          <div class="panel-head">Кисть / штамп</div>
+          <div class="brush-panel">
+            <label class="field">Пресет кисти
+              <select id="brushPreset">
+                <option value="clayRound">Clay Round</option>
+                <option value="clayBlock">Clay Block</option>
+                <option value="clayRing">Clay Ring</option>
+                <option value="carve">Carve</option>
+                <option value="smooth">Smooth</option>
+                <option value="inflate">Inflate</option>
+                <option value="detail">Detail</option>
+                <option value="hardSurface">Hard Surface</option>
+              </select>
+            </label>
+            <div class="preset-actions">
+              <button id="savePreset" class="mini">Сохранить пресет</button>
+              <button id="deletePreset" class="mini">Удалить</button>
+            </div>
+            <label class="check"><input id="surfaceMode" type="checkbox" /> Размещение по поверхности</label>
+            <label class="field">Режим штриха
+              <select id="strokeMode">
+                <option value="direct">Direct — по курсору</option>
+                <option value="lazy">Lazy — тянется за пером</option>
+                <option value="steady">Steady — догоняет перо</option>
+                <option value="single">Single — один штамп</option>
+              </select>
+            </label>
+            <label class="field" id="tubeStyleRow" hidden>Стиль трубки
+              <select id="tubeStyle">
+                <option value="spline">Сплайн — органика</option>
+                <option value="pipe">Труба — отводы и муфты</option>
+              </select>
+            </label>
+            <label class="field">Форма штампа
+              <select id="brushShape">
+                <option value="sphere">Sphere — шар</option>
+                <option value="cube">Cube — блок</option>
+                <option value="torus">Torus — кольцо</option>
+                <option value="capsule">Capsule — капсула</option>
+                <option value="cylinder">Cylinder — цилиндр</option>
+                <option value="gouge">Gouge — резец</option>
+              </select>
+            </label>
+            <label class="field">Кривая спада
+              <select id="falloff">
+                <option value="smooth">Smooth — без ступеньки</option>
+                <option value="smoothstep">Smooth step — со ступенькой</option>
+                <option value="smoothout">Smooth out — держит край</option>
+                <option value="sharp">Sharp — острие</option>
+                <option value="linear">Linear — линейно</option>
+              </select>
+            </label>
+            <label class="field" id="warpRow">Режим деформации
+              <select id="warpMode">
+                <option value="drag">Тянуть</option>
+                <option value="twist">Скрутить</option>
+                <option value="scale">Сжать / растянуть</option>
+              </select>
+            </label>
+            <label class="field">Шаг штампов <span id="spacingValue">0.35</span>
+              <input id="spacing" type="range" min="0.05" max="1.5" step="0.05" value="0.35" />
+            </label>
+            <label class="field" id="compressRow">Сжимаемость <span id="compressValue">0.50</span>
+              <input id="compressibility" type="range" min="0" max="1" step="0.05" value="0.5" />
+            </label>
+            <label class="field" id="paintRow">Интенсивность цвета <span id="paintRateValue">0.55</span>
+              <input id="paintRate" type="range" min="0.05" max="1" step="0.05" value="0.55" />
+            </label>
+            <div id="cubeParams" class="shape-params" hidden>
+              <label class="field">Ширина <span id="cubeWValue">1.00</span><input id="cubeW" type="range" min="0.2" max="2.5" step="0.05" value="1" /></label>
+              <label class="field">Высота <span id="cubeHValue">1.00</span><input id="cubeH" type="range" min="0.2" max="2.5" step="0.05" value="1" /></label>
+              <label class="field">Глубина <span id="cubeDValue">1.00</span><input id="cubeD" type="range" min="0.2" max="2.5" step="0.05" value="1" /></label>
+            </div>
+            <div id="torusParams" class="shape-params" hidden>
+              <label class="field">Радиус кольца <span id="torusRValue">0.75</span><input id="torusR" type="range" min="0.2" max="1.5" step="0.05" value="0.75" /></label>
+              <label class="field">Толщина <span id="torusTValue">0.25</span><input id="torusT" type="range" min="0.05" max="0.8" step="0.05" value="0.25" /></label>
+            </div>
+            <label class="field">Цвет кисти
+              <input id="brushColor" type="color" value="#b7c0cc" />
+            </label>
+            <label class="field">Радиус <span id="brushRadiusValue">1.00</span> <span class="fact" id="brushRadiusFact"></span>
+              <input id="brushRadius" type="range" min="0.3" max="2.5" step="0.05" value="1" />
+            </label>
+            <label class="field">Глубина <span id="brushDepthValue">1.00</span>
+              <input id="brushDepth" type="range" min="0.1" max="3" step="0.05" value="1" />
+            </label>
+            <label class="field">Мягкость <span id="brushSoftnessValue">0.65</span>
+              <input id="brushSoftness" type="range" min="0.15" max="1" step="0.05" value="0.65" />
+            </label>
+            <label class="check"><input id="brushCursor" type="checkbox" checked /> Показывать штамп</label>
+            <label class="check"><input id="symmetryX" type="checkbox" /> Симметрия X</label>
+            <label class="check"><input id="symmetryY" type="checkbox" /> Y</label>
+            <label class="check"><input id="symmetryZ" type="checkbox" /> Z</label>
+          </div>
+
+          <div class="panel-head">Скелет / поза</div>
+          <div id="rigPanel" class="rig-panel"></div>
+
+          <div class="panel-head">Диагностика HID</div>
+          <label class="field">Канал давления
+            <select id="pressureChannel">
+              <option value="0">0</option><option value="1">1</option><option value="2">2</option>
+              <option value="3" selected>3</option><option value="4">4</option><option value="5">5</option>
+              <option value="6">6</option><option value="7">7</option><option value="8">8</option>
+            </select>
+          </label>
+          <div class="hid-words" id="hidWords">Сырые 16-битные слова появятся после подключения пера.</div>
+        </aside>
+      </main>
+
+      <footer class="bottombar">
+        <span><b>Перо</b> — лепка</span>
+        <span><b>Мышь</b> — вращение объекта</span>
+        <span><b>Alt+ЛКМ / СКМ / ПКМ</b> — орбита / пан / зум вокруг курсора</span>
+        <span><b>Alt+клик</b> — пипетка цвета</span>
+        <span><b>ПКМ</b> — действия · <b>Space</b> — палитра</span>
+        <span><b>G / R / E</b> — гизмо: move / rotate / scale</span>
+        <span><b>S / Alt+S</b> — войти в зону / выйти</span>
+        <span><b>C</b> — притянуть висящую деталь</span>
+        <span><b>Tab</b> — Clay ↔ Carve</span>
+        <span><b>1–7 / 8–9 / P X I</b> — инструменты: 8 Warp, 9 Buildup, P Paint, X Crease, I Elastic</span>
+        <span><b>Ctrl+колесо</b> — радиус кисти</span>
+        <span><b>Numpad 1/3/7</b> — виды · <b>5</b> — орто · <b>F</b> — кадр</span>
+        <span><b>Ctrl+Z</b> — undo</span>
+      </footer>
+    </div>
+    <script type="module" src="/src/main.js"></script>
+  </body>
+</html>

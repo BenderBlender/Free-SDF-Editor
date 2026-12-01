@@ -1,0 +1,18 @@
+{
+  "mcpServers": {
+    "sdf-studio": {
+      "type": "stdio",
+      "command": "python",
+      "args": [
+        "-X",
+        "utf8",
+        "-u",
+        "tools/sdf_studio_mcp/server.py",
+        "--workspace",
+        ".",
+        "--cli",
+        "build/bin/Release/sdf_studio_cli.exe"
+      ]
+    }
+  }
+}

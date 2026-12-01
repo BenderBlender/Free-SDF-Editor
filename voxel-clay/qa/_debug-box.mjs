@@ -1,0 +1,13 @@
+import * as THREE from 'three';
+import { createField, applyOps, finalizeField } from '../src/clay.js';
+const V=THREE.Vector3, mat=new THREE.MeshBasicMaterial();
+const frameAt=(p,r=[0,0,0])=>{const m=new THREE.Matrix4();m.compose(new V(...p),new THREE.Quaternion().setFromEuler(new THREE.Euler(...r,'YXZ')),new V(1,1,1));return m;};
+const box={id:'x',type:'box',frame:frameAt([0,0.1,0]),size:{w:0.62,h:0.18,d:0.34},radius:0,bevel:0.01,color:'#838d92',mode:'union',sign:1,hardness:0.9,strengthFactor:1.05,blend:4};
+const N=64; const f=createField(N,mat); f.reset(); applyOps(f,[box]); 
+const idx=(x,y,z)=>x+N*y+N*N*z;
+console.log('raw box at 22,32,27', f.field[idx(22,32,27)]);
+console.log('raw box at 20,32,27', f.field[idx(20,32,27)]);
+console.log('raw box at 32,32,32', f.field[idx(32,32,32)]);
+finalizeField(f);
+console.log('sealed box at 22,32,27', f.field[idx(22,32,27)]);
+console.log('sealed box at 32,32,32', f.field[idx(32,32,32)]);

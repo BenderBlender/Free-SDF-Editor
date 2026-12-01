@@ -1,0 +1,29 @@
+<!doctype html>
+<html lang="ru">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>SDF-Studio · Доступ к диску M при запуске по расписанию</title>
+<style>
+  body {max-width:52rem;margin:3rem auto;padding:0 1rem;color:#202c35;font:17px/1.55 system-ui,sans-serif}
+  h1 {line-height:1.15} h2 {font-size:1.2rem;margin-top:2rem}
+  th,td {text-align:left;vertical-align:top;padding:.6rem;border-bottom:1px solid #ccd5db}
+  table {border-collapse:collapse;width:100%} code {overflow-wrap:anywhere} a {color:#005394}
+</style>
+<main>
+<p>SDF-Studio · 24 ноября 2026 · время московское</p>
+<h1>Почему фоновая задача пропускала работу на диске M:</h1>
+<p>Разовая проверка по таймеру воспроизвела проблему. Команда получила Linux-среду с временной рабочей папкой. Проект на Windows-компьютере был доступен в открытой локальной сессии.</p>
+<h2>Один файл в двух средах</h2>
+<table>
+<thead><tr><th>Проверка</th><th>Наблюдение</th></tr></thead>
+<tbody>
+<tr><td>Windows<br><code>DESKTOP-J8EH1KB</code></td><td>Windows определила <code>M:</code> как локальный том <code>SOFT2</code>, Fixed, NTFS, <code>\Device\HarddiskVolume13</code>. Реестр <code>.foreman/promises.jsonl</code> прочитан (29 506 байт на момент проверки). Временный файл в <code>.work</code> записан, прочитан и удалён. Аппаратный тест <code>atlas_surface_hardware</code> прошёл за 0,34 с.</td></tr>
+<tr><td>Проверка по таймеру<br>12:03:17–12:03:50</td><td>Linux 6.18.57, компьютер <code>77d885a00edc</code>, папка <code>/workspace/scratch/ee3fd36aa06c</code>. При обращении к <code>/mnt/m</code> и <code>/workspace/.foreman/promises.jsonl</code> получена ошибка <code>Errno 2</code> (путь отсутствует).</td></tr>
+</tbody></table>
+<h2>Что произошло раньше</h2>
+<p>Ночная задача на 03:30 выполнялась с 03:25:07 до 03:26:33. Она сообщила о пустой временной папке. Дневная задача на 11:55 выполнялась с 11:53:35 до 11:54:15. Она сообщила, что исходники и реестр на M: недоступны, и пропустила попытку. Имя компьютера и ОС в этих двух журналах отсутствуют.</p>
+<h2>Настройка следующего запуска</h2>
+<p>У основной задачи включено наследование среды. Сервис не вернул сведений о выбранном компьютере. Следующий запуск запланирован на 12:55 МСК. Для работы с этой копией проекта задаче нужен локальный проект <code>M:\Neyrosety\Conept-Art-3D-Modeler</code> в настольном приложении на <code>DESKTOP-J8EH1KB</code>. Доступ подтверждает чтение реестра именно по таймеру.</p>
+<p><a href="https://learn.chatgpt.com/docs/automations?surface=app">Документация OpenAI о задачах по расписанию</a></p>
+</main>
+</html>

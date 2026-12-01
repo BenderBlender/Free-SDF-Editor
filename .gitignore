@@ -1,0 +1,53 @@
+# Build & scratch artifacts
+build/
+engine/build/
+.work/
+engine/.work/
+tmp/
+.tmp/
+__pycache__/
+*.pyc
+*.pyo
+*.pyd
+.vs/
+out/
+
+# Standalone local Beta1 distribution & archival backup mirrors
+Beta1/
+*_Bakup/
+*.zip
+*.7z
+
+# Compiled binaries, heavy meshes & raw capture buffers
+*.exe
+*.dll
+*.lib
+*.exp
+*.pdb
+*.ilk
+*.obj
+*.ppm
+*.bin
+engine/third_party/hlslpp/premake/linux/premake5
+engine/third_party/hlslpp/premake/osx/premake5
+generated/
+engine/bench/results/
+research/
+references/
+Protoype/
+elephant-goldfish-model/
+
+# Local toolchains & JS frontend dependencies
+tools/cmake-*/
+voxel-clay/node_modules/
+voxel-clay/dist/
+voxel-clay/public/
+
+# Private local agent memory, logs & machine-specific paths
+.foreman/
+.workbuddy-ai/
+.claude/settings.local.json
+.mcp.json
+.cmake_path
+imgui.ini
+engine/imgui.ini

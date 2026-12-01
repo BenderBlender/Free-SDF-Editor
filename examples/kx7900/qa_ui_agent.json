@@ -1,0 +1,1664 @@
+{
+  "ok": false,
+  "has_scene_bounds": true,
+  "scene_bounds_min_yup": [
+    -55.6,
+    -0.0388971,
+    -74.1551
+  ],
+  "scene_bounds_max_yup": [
+    55.6,
+    162.799,
+    91.9479
+  ],
+  "summary": {
+    "body_count": 17,
+    "empty_csg_count": 0,
+    "floating_count": 0,
+    "floor_penetration_count": 0,
+    "clean_touch_count": 4,
+    "seating_contact_count": 26,
+    "excessive_collision_count": 0,
+    "near_miss_gap_count": 8,
+    "unseated_tube_endpoint_count": 4,
+    "mirror_seam_warning_count": 1
+  },
+  "bodies": [
+    {
+      "body_index": 0,
+      "object_id": 3,
+      "array_index": 0,
+      "mirror_copy_mask": 0,
+      "label": "Hull_Cockpit",
+      "bounds_min_yup": [
+        -36,
+        45.7506,
+        -21.7801
+      ],
+      "bounds_max_yup": [
+        36,
+        122.415,
+        29.8464
+      ],
+      "center_yup": [
+        0,
+        84.0827,
+        4.03312
+      ],
+      "empty_after_csg": false,
+      "grounded": false,
+      "floor_penetration": false,
+      "connected_to_ground": true,
+      "floor_clearance_mm": 45.7506
+    },
+    {
+      "body_index": 1,
+      "object_id": 18,
+      "array_index": 0,
+      "mirror_copy_mask": 0,
+      "label": "Cockpit_Interior",
+      "bounds_min_yup": [
+        -14.231,
+        88.4849,
+        -16.3835
+      ],
+      "bounds_max_yup": [
+        14.231,
+        121.878,
+        12.8
+      ],
+      "center_yup": [
+        0,
+        105.181,
+        -1.79177
+      ],
+      "empty_after_csg": false,
+      "grounded": false,
+      "floor_penetration": false,
+      "connected_to_ground": true,
+      "floor_clearance_mm": 88.4849
+    },
+    {
+      "body_index": 2,
+      "object_id": 28,
+      "array_index": 0,
+      "mirror_copy_mask": 0,
+      "label": "Headlights_Housing",
+      "bounds_min_yup": [
+        -23.5,
+        84.4,
+        13.1
+      ],
+      "bounds_max_yup": [
+        -14.5,
+        107.2,
+        27.7
+      ],
+      "center_yup": [
+        -19,
+        95.8,
+        20.4
+      ],
+      "empty_after_csg": false,
+      "grounded": false,
+      "floor_penetration": false,
+      "connected_to_ground": true,
+      "floor_clearance_mm": 84.4
+    },
+    {
+      "body_index": 3,
+      "object_id": 28,
+      "array_index": 0,
+      "mirror_copy_mask": 1,
+      "label": "Headlights_Housing[m=X]",
+      "bounds_min_yup": [
+        14.5,
+        84.4,
+        13.1
+      ],
+      "bounds_max_yup": [
+        23.5,
+        107.2,
+        27.7
+      ],
+      "center_yup": [
+        19,
+        95.8,
+        20.4
+      ],
+      "empty_after_csg": false,
+      "grounded": false,
+      "floor_penetration": false,
+      "connected_to_ground": true,
+      "floor_clearance_mm": 84.4
+    },
+    {
+      "body_index": 4,
+      "object_id": 34,
+      "array_index": 0,
+      "mirror_copy_mask": 0,
+      "label": "Headlight_Lenses",
+      "bounds_min_yup": [
+        -22.7,
+        85.3,
+        18.6
+      ],
+      "bounds_max_yup": [
+        -15.2,
+        106.5,
+        28.5
+      ],
+      "center_yup": [
+        -18.95,
+        95.9,
+        23.55
+      ],
+      "empty_after_csg": false,
+      "grounded": false,
+      "floor_penetration": false,
+      "connected_to_ground": true,
+      "floor_clearance_mm": 85.3
+    },
+    {
+      "body_index": 5,
+      "object_id": 34,
+      "array_index": 0,
+      "mirror_copy_mask": 1,
+      "label": "Headlight_Lenses[m=X]",
+      "bounds_min_yup": [
+        15.2,
+        85.3,
+        18.6
+      ],
+      "bounds_max_yup": [
+        22.7,
+        106.5,
+        28.5
+      ],
+      "center_yup": [
+        18.95,
+        95.9,
+        23.55
+      ],
+      "empty_after_csg": false,
+      "grounded": false,
+      "floor_penetration": false,
+      "connected_to_ground": true,
+      "floor_clearance_mm": 85.3
+    },
+    {
+      "body_index": 6,
+      "object_id": 40,
+      "array_index": 0,
+      "mirror_copy_mask": 0,
+      "label": "RollCage",
+      "bounds_min_yup": [
+        -21.4,
+        99.8,
+        -18.8
+      ],
+      "bounds_max_yup": [
+        21.4,
+        162.799,
+        15.2
+      ],
+      "center_yup": [
+        0,
+        131.3,
+        -1.8
+      ],
+      "empty_after_csg": false,
+      "grounded": false,
+      "floor_penetration": false,
+      "connected_to_ground": true,
+      "floor_clearance_mm": 99.8
+    },
+    {
+      "body_index": 7,
+      "object_id": 59,
+      "array_index": 0,
+      "mirror_copy_mask": 0,
+      "label": "Forklift_Mast",
+      "bounds_min_yup": [
+        -13.8038,
+        9,
+        16.9729
+      ],
+      "bounds_max_yup": [
+        13.8038,
+        78.9,
+        33.3111
+      ],
+      "center_yup": [
+        0,
+        43.95,
+        25.142
+      ],
+      "empty_after_csg": false,
+      "grounded": false,
+      "floor_penetration": false,
+      "connected_to_ground": true,
+      "floor_clearance_mm": 9
+    },
+    {
+      "body_index": 8,
+      "object_id": 73,
+      "array_index": 0,
+      "mirror_copy_mask": 0,
+      "label": "Forklift_Forks",
+      "bounds_min_yup": [
+        -12.5334,
+        2.96205,
+        31.6
+      ],
+      "bounds_max_yup": [
+        12.5334,
+        37.5381,
+        91.9479
+      ],
+      "center_yup": [
+        0,
+        20.2501,
+        61.774
+      ],
+      "empty_after_csg": false,
+      "grounded": false,
+      "floor_penetration": false,
+      "connected_to_ground": true,
+      "floor_clearance_mm": 2.96205
+    },
+    {
+      "body_index": 9,
+      "object_id": 85,
+      "array_index": 0,
+      "mirror_copy_mask": 0,
+      "label": "Leg_L",
+      "bounds_min_yup": [
+        -41.321,
+        -0.0388971,
+        -33.7
+      ],
+      "bounds_max_yup": [
+        -25.779,
+        70.8339,
+        20.5273
+      ],
+      "center_yup": [
+        -33.55,
+        35.3975,
+        -6.58637
+      ],
+      "empty_after_csg": false,
+      "grounded": true,
+      "floor_penetration": false,
+      "connected_to_ground": true,
+      "floor_clearance_mm": -0.0388971
+    },
+    {
+      "body_index": 10,
+      "object_id": 114,
+      "array_index": 0,
+      "mirror_copy_mask": 0,
+      "label": "Leg_R",
+      "bounds_min_yup": [
+        25.779,
+        -0.0388971,
+        -33.7
+      ],
+      "bounds_max_yup": [
+        41.321,
+        70.8339,
+        20.5273
+      ],
+      "center_yup": [
+        33.55,
+        35.3975,
+        -6.58637
+      ],
+      "empty_after_csg": false,
+      "grounded": true,
+      "floor_penetration": false,
+      "connected_to_ground": true,
+      "floor_clearance_mm": -0.0388971
+    },
+    {
+      "body_index": 11,
+      "object_id": 147,
+      "array_index": 0,
+      "mirror_copy_mask": 0,
+      "label": "Arm_L",
+      "bounds_min_yup": [
+        -55.6,
+        33.1107,
+        -12.5
+      ],
+      "bounds_max_yup": [
+        -22,
+        100.7,
+        71.1215
+      ],
+      "center_yup": [
+        -38.8,
+        66.9053,
+        29.3108
+      ],
+      "empty_after_csg": false,
+      "grounded": false,
+      "floor_penetration": false,
+      "connected_to_ground": true,
+      "floor_clearance_mm": 33.1107
+    },
+    {
+      "body_index": 12,
+      "object_id": 176,
+      "array_index": 0,
+      "mirror_copy_mask": 0,
+      "label": "Arm_R",
+      "bounds_min_yup": [
+        22,
+        33.1107,
+        -12.5
+      ],
+      "bounds_max_yup": [
+        55.6,
+        100.7,
+        71.1215
+      ],
+      "center_yup": [
+        38.8,
+        66.9053,
+        29.3108
+      ],
+      "empty_after_csg": false,
+      "grounded": false,
+      "floor_penetration": false,
+      "connected_to_ground": true,
+      "floor_clearance_mm": 33.1107
+    },
+    {
+      "body_index": 13,
+      "object_id": 208,
+      "array_index": 0,
+      "mirror_copy_mask": 0,
+      "label": "Rear_PowerPack",
+      "bounds_min_yup": [
+        -22,
+        62.5,
+        -44.0384
+      ],
+      "bounds_max_yup": [
+        22,
+        143.68,
+        -16.4887
+      ],
+      "center_yup": [
+        0,
+        103.09,
+        -30.2636
+      ],
+      "empty_after_csg": false,
+      "grounded": false,
+      "floor_penetration": false,
+      "connected_to_ground": true,
+      "floor_clearance_mm": 62.5
+    },
+    {
+      "body_index": 14,
+      "object_id": 232,
+      "array_index": 0,
+      "mirror_copy_mask": 0,
+      "label": "Crane_Winch",
+      "bounds_min_yup": [
+        -14.1,
+        77,
+        -74.1551
+      ],
+      "bounds_max_yup": [
+        19,
+        158.305,
+        -25.7
+      ],
+      "center_yup": [
+        2.45001,
+        117.653,
+        -49.9276
+      ],
+      "empty_after_csg": false,
+      "grounded": false,
+      "floor_penetration": false,
+      "connected_to_ground": true,
+      "floor_clearance_mm": 77
+    },
+    {
+      "body_index": 15,
+      "object_id": 266,
+      "array_index": 0,
+      "mirror_copy_mask": 0,
+      "label": "Kitbash_Manifold",
+      "bounds_min_yup": [
+        -13.3,
+        116.263,
+        -35.1713
+      ],
+      "bounds_max_yup": [
+        4.3,
+        127.965,
+        -25.4345
+      ],
+      "center_yup": [
+        -4.5,
+        122.114,
+        -30.3029
+      ],
+      "empty_after_csg": false,
+      "grounded": false,
+      "floor_penetration": false,
+      "connected_to_ground": true,
+      "floor_clearance_mm": 116.263
+    },
+    {
+      "body_index": 16,
+      "object_id": 269,
+      "array_index": 0,
+      "mirror_copy_mask": 0,
+      "label": "Hydraulic_Hoses",
+      "bounds_min_yup": [
+        -51.7247,
+        36.4094,
+        -42.1255
+      ],
+      "bounds_max_yup": [
+        51.7247,
+        130.773,
+        36.2522
+      ],
+      "center_yup": [
+        0,
+        83.5912,
+        -2.93664
+      ],
+      "empty_after_csg": false,
+      "grounded": false,
+      "floor_penetration": false,
+      "connected_to_ground": true,
+      "floor_clearance_mm": 36.4094
+    }
+  ],
+  "contacts": [
+    {
+      "kind": "seating_contact",
+      "body_a": 0,
+      "body_b": 1,
+      "label_a": "Hull_Cockpit",
+      "label_b": "Cockpit_Interior",
+      "gap_mm": 0,
+      "penetration_mm": 1.82483,
+      "deep_fraction": 0,
+      "witness_yup": [
+        -2.63995,
+        115.217,
+        -16.3835
+      ]
+    },
+    {
+      "kind": "seating_contact",
+      "body_a": 0,
+      "body_b": 2,
+      "label_a": "Hull_Cockpit",
+      "label_b": "Headlights_Housing",
+      "gap_mm": 0,
+      "penetration_mm": 5.27003,
+      "deep_fraction": 0.0353982,
+      "witness_yup": [
+        -15.61,
+        87.6287,
+        20.3999
+      ]
+    },
+    {
+      "kind": "seating_contact",
+      "body_a": 0,
+      "body_b": 3,
+      "label_a": "Hull_Cockpit",
+      "label_b": "Headlights_Housing[m=X]",
+      "gap_mm": 0,
+      "penetration_mm": 5.27003,
+      "deep_fraction": 0.0438596,
+      "witness_yup": [
+        15.61,
+        87.6287,
+        20.3999
+      ]
+    },
+    {
+      "kind": "seating_contact",
+      "body_a": 0,
+      "body_b": 4,
+      "label_a": "Hull_Cockpit",
+      "label_b": "Headlight_Lenses",
+      "gap_mm": 0,
+      "penetration_mm": 1.15565,
+      "deep_fraction": 0,
+      "witness_yup": [
+        -17.7,
+        95.5,
+        25.1
+      ]
+    },
+    {
+      "kind": "seating_contact",
+      "body_a": 0,
+      "body_b": 5,
+      "label_a": "Hull_Cockpit",
+      "label_b": "Headlight_Lenses[m=X]",
+      "gap_mm": 0,
+      "penetration_mm": 0.807959,
+      "deep_fraction": 0,
+      "witness_yup": [
+        18.202,
+        95.9001,
+        24.3943
+      ]
+    },
+    {
+      "kind": "seating_contact",
+      "body_a": 0,
+      "body_b": 6,
+      "label_a": "Hull_Cockpit",
+      "label_b": "RollCage",
+      "gap_mm": 0,
+      "penetration_mm": 3.13844,
+      "deep_fraction": 0,
+      "witness_yup": [
+        0,
+        118,
+        -18.8
+      ]
+    },
+    {
+      "kind": "seating_contact",
+      "body_a": 0,
+      "body_b": 7,
+      "label_a": "Hull_Cockpit",
+      "label_b": "Forklift_Mast",
+      "gap_mm": 0,
+      "penetration_mm": 4.04462,
+      "deep_fraction": 0,
+      "witness_yup": [
+        -8.05574,
+        56.3703,
+        16.9729
+      ]
+    },
+    {
+      "kind": "seating_contact",
+      "body_a": 0,
+      "body_b": 9,
+      "label_a": "Hull_Cockpit",
+      "label_b": "Leg_L",
+      "gap_mm": 0,
+      "penetration_mm": 6.61121,
+      "deep_fraction": 0,
+      "witness_yup": [
+        -27.3059,
+        60.842,
+        -6.49217
+      ]
+    },
+    {
+      "kind": "seating_contact",
+      "body_a": 0,
+      "body_b": 10,
+      "label_a": "Hull_Cockpit",
+      "label_b": "Leg_R",
+      "gap_mm": 0,
+      "penetration_mm": 6.61121,
+      "deep_fraction": 0,
+      "witness_yup": [
+        27.3059,
+        60.842,
+        -6.49217
+      ]
+    },
+    {
+      "kind": "seating_contact",
+      "body_a": 0,
+      "body_b": 11,
+      "label_a": "Hull_Cockpit",
+      "label_b": "Arm_L",
+      "gap_mm": 0,
+      "penetration_mm": 3.71592,
+      "deep_fraction": 0,
+      "witness_yup": [
+        -22.2991,
+        78.3092,
+        7.04164
+      ]
+    },
+    {
+      "kind": "seating_contact",
+      "body_a": 0,
+      "body_b": 12,
+      "label_a": "Hull_Cockpit",
+      "label_b": "Arm_R",
+      "gap_mm": 0,
+      "penetration_mm": 3.71592,
+      "deep_fraction": 0,
+      "witness_yup": [
+        22.2991,
+        78.3092,
+        7.04164
+      ]
+    },
+    {
+      "kind": "seating_contact",
+      "body_a": 0,
+      "body_b": 13,
+      "label_a": "Hull_Cockpit",
+      "label_b": "Rear_PowerPack",
+      "gap_mm": 0,
+      "penetration_mm": 4.51128,
+      "deep_fraction": 0,
+      "witness_yup": [
+        -12.7602,
+        92.832,
+        -16.4887
+      ]
+    },
+    {
+      "kind": "seating_contact",
+      "body_a": 0,
+      "body_b": 16,
+      "label_a": "Hull_Cockpit",
+      "label_b": "Hydraulic_Hoses",
+      "gap_mm": 0,
+      "penetration_mm": 5.51473,
+      "deep_fraction": 0,
+      "witness_yup": [
+        -15.2508,
+        76.5614,
+        22.681
+      ]
+    },
+    {
+      "kind": "seating_contact",
+      "body_a": 1,
+      "body_b": 6,
+      "label_a": "Cockpit_Interior",
+      "label_b": "RollCage",
+      "gap_mm": 0,
+      "penetration_mm": 0.732306,
+      "deep_fraction": 0,
+      "witness_yup": [
+        9.53674e-07,
+        118.368,
+        -15.9323
+      ]
+    },
+    {
+      "kind": "seating_contact",
+      "body_a": 2,
+      "body_b": 4,
+      "label_a": "Headlights_Housing",
+      "label_b": "Headlight_Lenses",
+      "gap_mm": 0,
+      "penetration_mm": 1.39086,
+      "deep_fraction": 0,
+      "witness_yup": [
+        -21.194,
+        95.9001,
+        24.0091
+      ]
+    },
+    {
+      "kind": "seating_contact",
+      "body_a": 2,
+      "body_b": 6,
+      "label_a": "Headlights_Housing",
+      "label_b": "RollCage",
+      "gap_mm": 0,
+      "penetration_mm": 1.83105,
+      "deep_fraction": 0,
+      "witness_yup": [
+        -17.2143,
+        101.929,
+        13.3688
+      ]
+    },
+    {
+      "kind": "seating_contact",
+      "body_a": 3,
+      "body_b": 5,
+      "label_a": "Headlights_Housing[m=X]",
+      "label_b": "Headlight_Lenses[m=X]",
+      "gap_mm": 0,
+      "penetration_mm": 1.45011,
+      "deep_fraction": 0,
+      "witness_yup": [
+        19.698,
+        95.9001,
+        23.9499
+      ]
+    },
+    {
+      "kind": "seating_contact",
+      "body_a": 3,
+      "body_b": 6,
+      "label_a": "Headlights_Housing[m=X]",
+      "label_b": "RollCage",
+      "gap_mm": 0,
+      "penetration_mm": 1.83105,
+      "deep_fraction": 0,
+      "witness_yup": [
+        17.2143,
+        101.929,
+        13.3688
+      ]
+    },
+    {
+      "kind": "seating_contact",
+      "body_a": 7,
+      "body_b": 8,
+      "label_a": "Forklift_Mast",
+      "label_b": "Forklift_Forks",
+      "gap_mm": 0,
+      "penetration_mm": 1.4,
+      "deep_fraction": 0,
+      "witness_yup": [
+        -9.81208,
+        10.5161,
+        31.6
+      ]
+    },
+    {
+      "kind": "seating_contact",
+      "body_a": 7,
+      "body_b": 16,
+      "label_a": "Forklift_Mast",
+      "label_b": "Hydraulic_Hoses",
+      "gap_mm": 0,
+      "penetration_mm": 0.674239,
+      "deep_fraction": 0,
+      "witness_yup": [
+        12.1274,
+        68.4449,
+        28.9742
+      ]
+    },
+    {
+      "kind": "clean_touch",
+      "body_a": 9,
+      "body_b": 16,
+      "label_a": "Leg_L",
+      "label_b": "Hydraulic_Hoses",
+      "gap_mm": 1.20514,
+      "penetration_mm": 0,
+      "deep_fraction": 0,
+      "witness_yup": [
+        -31.8049,
+        60.842,
+        -12.0258
+      ]
+    },
+    {
+      "kind": "clean_touch",
+      "body_a": 10,
+      "body_b": 16,
+      "label_a": "Leg_R",
+      "label_b": "Hydraulic_Hoses",
+      "gap_mm": 1.20514,
+      "penetration_mm": 0,
+      "deep_fraction": 0,
+      "witness_yup": [
+        31.8049,
+        60.842,
+        -12.0258
+      ]
+    },
+    {
+      "kind": "seating_contact",
+      "body_a": 11,
+      "body_b": 16,
+      "label_a": "Arm_L",
+      "label_b": "Hydraulic_Hoses",
+      "gap_mm": 0,
+      "penetration_mm": 2.28135,
+      "deep_fraction": 0,
+      "witness_yup": [
+        -47.9307,
+        75.3514,
+        6.39828
+      ]
+    },
+    {
+      "kind": "seating_contact",
+      "body_a": 12,
+      "body_b": 16,
+      "label_a": "Arm_R",
+      "label_b": "Hydraulic_Hoses",
+      "gap_mm": 0,
+      "penetration_mm": 2.28135,
+      "deep_fraction": 0,
+      "witness_yup": [
+        47.9307,
+        75.3514,
+        6.39828
+      ]
+    },
+    {
+      "kind": "seating_contact",
+      "body_a": 13,
+      "body_b": 14,
+      "label_a": "Rear_PowerPack",
+      "label_b": "Crane_Winch",
+      "gap_mm": 0,
+      "penetration_mm": 2.40527,
+      "deep_fraction": 0,
+      "witness_yup": [
+        16.5947,
+        81.349,
+        -43.9605
+      ]
+    },
+    {
+      "kind": "seating_contact",
+      "body_a": 13,
+      "body_b": 15,
+      "label_a": "Rear_PowerPack",
+      "label_b": "Kitbash_Manifold",
+      "gap_mm": 0,
+      "penetration_mm": 1.71524,
+      "deep_fraction": 0,
+      "witness_yup": [
+        -13.2873,
+        119.81,
+        -34.1106
+      ]
+    },
+    {
+      "kind": "seating_contact",
+      "body_a": 13,
+      "body_b": 16,
+      "label_a": "Rear_PowerPack",
+      "label_b": "Hydraulic_Hoses",
+      "gap_mm": 0,
+      "penetration_mm": 3.90344,
+      "deep_fraction": 0,
+      "witness_yup": [
+        -15.5966,
+        84.911,
+        -29.2069
+      ]
+    },
+    {
+      "kind": "seating_contact",
+      "body_a": 14,
+      "body_b": 15,
+      "label_a": "Crane_Winch",
+      "label_b": "Kitbash_Manifold",
+      "gap_mm": 0,
+      "penetration_mm": 1.18729,
+      "deep_fraction": 0,
+      "witness_yup": [
+        4.28729,
+        119.81,
+        -34.1106
+      ]
+    },
+    {
+      "kind": "clean_touch",
+      "body_a": 14,
+      "body_b": 16,
+      "label_a": "Crane_Winch",
+      "label_b": "Hydraulic_Hoses",
+      "gap_mm": 0,
+      "penetration_mm": 0.203358,
+      "deep_fraction": 0,
+      "witness_yup": [
+        6.11912,
+        125.322,
+        -42.1255
+      ]
+    },
+    {
+      "kind": "clean_touch",
+      "body_a": 15,
+      "body_b": 16,
+      "label_a": "Kitbash_Manifold",
+      "label_b": "Hydraulic_Hoses",
+      "gap_mm": 0.907761,
+      "penetration_mm": 0,
+      "deep_fraction": 0,
+      "witness_yup": [
+        -12.0429,
+        123.786,
+        -34.4758
+      ]
+    }
+  ],
+  "issues": [
+    {
+      "kind": "near_miss_gap",
+      "body_a": 0,
+      "body_b": 14,
+      "label_a": "Hull_Cockpit",
+      "label_b": "Crane_Winch",
+      "gap_mm": 4.18151,
+      "penetration_mm": 0,
+      "deep_fraction": 0,
+      "witness_yup": [
+        6.50022,
+        113.136,
+        -21.2857
+      ]
+    },
+    {
+      "kind": "near_miss_gap",
+      "body_a": 0,
+      "body_b": 15,
+      "label_a": "Hull_Cockpit",
+      "label_b": "Kitbash_Manifold",
+      "gap_mm": 3.74123,
+      "penetration_mm": 0,
+      "deep_fraction": 0,
+      "witness_yup": [
+        0,
+        120.487,
+        -21.7801
+      ]
+    },
+    {
+      "kind": "near_miss_gap",
+      "body_a": 1,
+      "body_b": 13,
+      "label_a": "Cockpit_Interior",
+      "label_b": "Rear_PowerPack",
+      "gap_mm": 2.07799,
+      "penetration_mm": 0,
+      "deep_fraction": 0,
+      "witness_yup": [
+        -5.27989,
+        108.916,
+        -15.1201
+      ]
+    },
+    {
+      "kind": "near_miss_gap",
+      "body_a": 4,
+      "body_b": 6,
+      "label_a": "Headlight_Lenses",
+      "label_b": "RollCage",
+      "gap_mm": 3.41321,
+      "penetration_mm": 0,
+      "deep_fraction": 0,
+      "witness_yup": [
+        -17.2,
+        104.5,
+        18.6
+      ]
+    },
+    {
+      "kind": "near_miss_gap",
+      "body_a": 5,
+      "body_b": 6,
+      "label_a": "Headlight_Lenses[m=X]",
+      "label_b": "RollCage",
+      "gap_mm": 3.41321,
+      "penetration_mm": 0,
+      "deep_fraction": 0,
+      "witness_yup": [
+        17.2,
+        104.5,
+        18.6
+      ]
+    },
+    {
+      "kind": "near_miss_gap",
+      "body_a": 6,
+      "body_b": 13,
+      "label_a": "RollCage",
+      "label_b": "Rear_PowerPack",
+      "gap_mm": 3.66865,
+      "penetration_mm": 0,
+      "deep_fraction": 0,
+      "witness_yup": [
+        0,
+        118,
+        -18.8
+      ]
+    },
+    {
+      "kind": "near_miss_gap",
+      "body_a": 9,
+      "body_b": 11,
+      "label_a": "Leg_L",
+      "label_b": "Arm_L",
+      "gap_mm": 3.15081,
+      "penetration_mm": 0,
+      "deep_fraction": 0,
+      "witness_yup": [
+        -37.7764,
+        67.1983,
+        3.48388
+      ]
+    },
+    {
+      "kind": "near_miss_gap",
+      "body_a": 10,
+      "body_b": 12,
+      "label_a": "Leg_R",
+      "label_b": "Arm_R",
+      "gap_mm": 3.15081,
+      "penetration_mm": 0,
+      "deep_fraction": 0,
+      "witness_yup": [
+        37.7764,
+        67.1983,
+        3.48388
+      ]
+    }
+  ],
+  "floating": [],
+  "tube_endpoints": [
+    {
+      "object_id": 40,
+      "op_id": 41,
+      "object_name": "RollCage",
+      "op_name": "tube",
+      "end": "start",
+      "endpoint_yup": [
+        -18.5,
+        112,
+        -6
+      ],
+      "seated": true,
+      "gap_mm": 0,
+      "penetration_mm": 0,
+      "nearest_target_label": "Hull_Cockpit",
+      "correction_delta_yup": [
+        0.578642,
+        -0.924339,
+        -1
+      ]
+    },
+    {
+      "object_id": 40,
+      "op_id": 41,
+      "object_name": "RollCage",
+      "op_name": "tube",
+      "end": "end",
+      "endpoint_yup": [
+        0,
+        160.5,
+        -1.5
+      ],
+      "seated": true,
+      "gap_mm": 0,
+      "penetration_mm": 2,
+      "nearest_target_label": "RollCage",
+      "correction_delta_yup": [
+        -1.99995,
+        0.0142365,
+        0.00211167
+      ]
+    },
+    {
+      "object_id": 40,
+      "op_id": 42,
+      "object_name": "RollCage",
+      "op_name": "tube",
+      "end": "start",
+      "endpoint_yup": [
+        -17.2,
+        112,
+        12.5
+      ],
+      "seated": false,
+      "gap_mm": 2.5,
+      "penetration_mm": 0,
+      "nearest_target_label": "",
+      "correction_delta_yup": [
+        1.4,
+        0,
+        0
+      ]
+    },
+    {
+      "object_id": 40,
+      "op_id": 42,
+      "object_name": "RollCage",
+      "op_name": "tube",
+      "end": "end",
+      "endpoint_yup": [
+        0,
+        155,
+        5
+      ],
+      "seated": true,
+      "gap_mm": 0,
+      "penetration_mm": 1.7,
+      "nearest_target_label": "RollCage",
+      "correction_delta_yup": [
+        -1.69969,
+        0.0283203,
+        -0.0159645
+      ]
+    },
+    {
+      "object_id": 40,
+      "op_id": 52,
+      "object_name": "RollCage",
+      "op_name": "tube",
+      "end": "start",
+      "endpoint_yup": [
+        18.5,
+        112,
+        -6
+      ],
+      "seated": true,
+      "gap_mm": 0,
+      "penetration_mm": 0,
+      "nearest_target_label": "Hull_Cockpit",
+      "correction_delta_yup": [
+        -0.578642,
+        -0.924339,
+        -1
+      ]
+    },
+    {
+      "object_id": 40,
+      "op_id": 52,
+      "object_name": "RollCage",
+      "op_name": "tube",
+      "end": "end",
+      "endpoint_yup": [
+        0,
+        160.5,
+        -1.5
+      ],
+      "seated": true,
+      "gap_mm": 0,
+      "penetration_mm": 2,
+      "nearest_target_label": "RollCage",
+      "correction_delta_yup": [
+        1.99995,
+        0.0142365,
+        0.00211167
+      ]
+    },
+    {
+      "object_id": 40,
+      "op_id": 53,
+      "object_name": "RollCage",
+      "op_name": "tube",
+      "end": "start",
+      "endpoint_yup": [
+        17.2,
+        112,
+        12.5
+      ],
+      "seated": false,
+      "gap_mm": 2.5,
+      "penetration_mm": 0,
+      "nearest_target_label": "",
+      "correction_delta_yup": [
+        -1.4,
+        0,
+        0
+      ]
+    },
+    {
+      "object_id": 40,
+      "op_id": 53,
+      "object_name": "RollCage",
+      "op_name": "tube",
+      "end": "end",
+      "endpoint_yup": [
+        0,
+        155,
+        5
+      ],
+      "seated": true,
+      "gap_mm": 0,
+      "penetration_mm": 1.7,
+      "nearest_target_label": "RollCage",
+      "correction_delta_yup": [
+        1.69969,
+        0.0283203,
+        -0.0159645
+      ]
+    },
+    {
+      "object_id": 269,
+      "op_id": 270,
+      "object_name": "Hydraulic_Hoses",
+      "op_name": "tube",
+      "end": "start",
+      "endpoint_yup": [
+        -21,
+        83,
+        9
+      ],
+      "seated": true,
+      "gap_mm": 0,
+      "penetration_mm": 4.24031,
+      "nearest_target_label": "Hull_Cockpit",
+      "correction_delta_yup": [
+        -1,
+        3.9978,
+        -4.76833
+      ]
+    },
+    {
+      "object_id": 269,
+      "op_id": 270,
+      "object_name": "Hydraulic_Hoses",
+      "op_name": "tube",
+      "end": "end",
+      "endpoint_yup": [
+        -47,
+        75,
+        6.5
+      ],
+      "seated": true,
+      "gap_mm": 0,
+      "penetration_mm": 2.24437,
+      "nearest_target_label": "Arm_L",
+      "correction_delta_yup": [
+        0.604107,
+        0.48616,
+        2.10615
+      ]
+    },
+    {
+      "object_id": 269,
+      "op_id": 271,
+      "object_name": "Hydraulic_Hoses",
+      "op_name": "tube",
+      "end": "start",
+      "endpoint_yup": [
+        21,
+        83,
+        9
+      ],
+      "seated": true,
+      "gap_mm": 0,
+      "penetration_mm": 4.24031,
+      "nearest_target_label": "Hull_Cockpit",
+      "correction_delta_yup": [
+        1,
+        3.9978,
+        -4.76833
+      ]
+    },
+    {
+      "object_id": 269,
+      "op_id": 271,
+      "object_name": "Hydraulic_Hoses",
+      "op_name": "tube",
+      "end": "end",
+      "endpoint_yup": [
+        47,
+        75,
+        6.5
+      ],
+      "seated": true,
+      "gap_mm": 0,
+      "penetration_mm": 2.24437,
+      "nearest_target_label": "Arm_R",
+      "correction_delta_yup": [
+        -0.604107,
+        0.48616,
+        2.10615
+      ]
+    },
+    {
+      "object_id": 269,
+      "op_id": 272,
+      "object_name": "Hydraulic_Hoses",
+      "op_name": "tube",
+      "end": "start",
+      "endpoint_yup": [
+        -47.5,
+        68,
+        10
+      ],
+      "seated": true,
+      "gap_mm": 0,
+      "penetration_mm": 0.477908,
+      "nearest_target_label": "Arm_L",
+      "correction_delta_yup": [
+        0,
+        0.107506,
+        0.465658
+      ]
+    },
+    {
+      "object_id": 269,
+      "op_id": 272,
+      "object_name": "Hydraulic_Hoses",
+      "op_name": "tube",
+      "end": "end",
+      "endpoint_yup": [
+        -48,
+        58.5,
+        36.5
+      ],
+      "seated": true,
+      "gap_mm": 2.98197,
+      "penetration_mm": 0,
+      "nearest_target_label": "Arm_L",
+      "correction_delta_yup": [
+        0,
+        -1.66603,
+        3.45085
+      ]
+    },
+    {
+      "object_id": 269,
+      "op_id": 273,
+      "object_name": "Hydraulic_Hoses",
+      "op_name": "tube",
+      "end": "start",
+      "endpoint_yup": [
+        47.5,
+        68,
+        10
+      ],
+      "seated": true,
+      "gap_mm": 0,
+      "penetration_mm": 0.477908,
+      "nearest_target_label": "Arm_R",
+      "correction_delta_yup": [
+        0,
+        0.107506,
+        0.465658
+      ]
+    },
+    {
+      "object_id": 269,
+      "op_id": 273,
+      "object_name": "Hydraulic_Hoses",
+      "op_name": "tube",
+      "end": "end",
+      "endpoint_yup": [
+        48,
+        58.5,
+        36.5
+      ],
+      "seated": true,
+      "gap_mm": 2.98197,
+      "penetration_mm": 0,
+      "nearest_target_label": "Arm_R",
+      "correction_delta_yup": [
+        0,
+        -1.66603,
+        3.45085
+      ]
+    },
+    {
+      "object_id": 269,
+      "op_id": 274,
+      "object_name": "Hydraulic_Hoses",
+      "op_name": "tube",
+      "end": "start",
+      "endpoint_yup": [
+        -14.5,
+        78,
+        21
+      ],
+      "seated": true,
+      "gap_mm": 0,
+      "penetration_mm": 6.5,
+      "nearest_target_label": "Hull_Cockpit",
+      "correction_delta_yup": [
+        -6.97165,
+        0.0421448,
+        0.237799
+      ]
+    },
+    {
+      "object_id": 269,
+      "op_id": 274,
+      "object_name": "Hydraulic_Hoses",
+      "op_name": "tube",
+      "end": "end",
+      "endpoint_yup": [
+        -10.5,
+        59.5,
+        30
+      ],
+      "seated": true,
+      "gap_mm": 0,
+      "penetration_mm": 0.1,
+      "nearest_target_label": "Forklift_Mast",
+      "correction_delta_yup": [
+        -0.00447464,
+        0,
+        0.0996571
+      ]
+    },
+    {
+      "object_id": 269,
+      "op_id": 275,
+      "object_name": "Hydraulic_Hoses",
+      "op_name": "tube",
+      "end": "start",
+      "endpoint_yup": [
+        14.5,
+        78,
+        21
+      ],
+      "seated": true,
+      "gap_mm": 0,
+      "penetration_mm": 6.5,
+      "nearest_target_label": "Hull_Cockpit",
+      "correction_delta_yup": [
+        6.97165,
+        0.0421448,
+        0.237799
+      ]
+    },
+    {
+      "object_id": 269,
+      "op_id": 275,
+      "object_name": "Hydraulic_Hoses",
+      "op_name": "tube",
+      "end": "end",
+      "endpoint_yup": [
+        10.5,
+        59.5,
+        30
+      ],
+      "seated": true,
+      "gap_mm": 0,
+      "penetration_mm": 0.1,
+      "nearest_target_label": "Forklift_Mast",
+      "correction_delta_yup": [
+        0.00447464,
+        0,
+        0.0996571
+      ]
+    },
+    {
+      "object_id": 269,
+      "op_id": 276,
+      "object_name": "Hydraulic_Hoses",
+      "op_name": "tube",
+      "end": "start",
+      "endpoint_yup": [
+        -15,
+        86,
+        -31
+      ],
+      "seated": true,
+      "gap_mm": 0,
+      "penetration_mm": 4.5,
+      "nearest_target_label": "Rear_PowerPack",
+      "correction_delta_yup": [
+        -4.5,
+        0,
+        0
+      ]
+    },
+    {
+      "object_id": 269,
+      "op_id": 276,
+      "object_name": "Hydraulic_Hoses",
+      "op_name": "tube",
+      "end": "end",
+      "endpoint_yup": [
+        -33,
+        37,
+        -5.5
+      ],
+      "seated": false,
+      "gap_mm": 3.44124,
+      "penetration_mm": 0,
+      "nearest_target_label": "Leg_L",
+      "correction_delta_yup": [
+        0,
+        -1.78612,
+        4.01157
+      ]
+    },
+    {
+      "object_id": 269,
+      "op_id": 277,
+      "object_name": "Hydraulic_Hoses",
+      "op_name": "tube",
+      "end": "start",
+      "endpoint_yup": [
+        15,
+        86,
+        -31
+      ],
+      "seated": true,
+      "gap_mm": 0,
+      "penetration_mm": 4.5,
+      "nearest_target_label": "Rear_PowerPack",
+      "correction_delta_yup": [
+        4.5,
+        0,
+        0
+      ]
+    },
+    {
+      "object_id": 269,
+      "op_id": 277,
+      "object_name": "Hydraulic_Hoses",
+      "op_name": "tube",
+      "end": "end",
+      "endpoint_yup": [
+        33,
+        37,
+        -5.5
+      ],
+      "seated": false,
+      "gap_mm": 3.44124,
+      "penetration_mm": 0,
+      "nearest_target_label": "Leg_R",
+      "correction_delta_yup": [
+        0,
+        -1.78612,
+        4.01157
+      ]
+    },
+    {
+      "object_id": 269,
+      "op_id": 278,
+      "object_name": "Hydraulic_Hoses",
+      "op_name": "tube",
+      "end": "start",
+      "endpoint_yup": [
+        -7,
+        129.5,
+        -31
+      ],
+      "seated": true,
+      "gap_mm": 2.05834,
+      "penetration_mm": 0,
+      "nearest_target_label": "Kitbash_Manifold",
+      "correction_delta_yup": [
+        -1.52429,
+        -1.83924,
+        1.90723
+      ]
+    },
+    {
+      "object_id": 269,
+      "op_id": 278,
+      "object_name": "Hydraulic_Hoses",
+      "op_name": "tube",
+      "end": "end",
+      "endpoint_yup": [
+        -13.5,
+        106,
+        -38
+      ],
+      "seated": true,
+      "gap_mm": 0,
+      "penetration_mm": 3,
+      "nearest_target_label": "Rear_PowerPack",
+      "correction_delta_yup": [
+        0,
+        0,
+        -3
+      ]
+    },
+    {
+      "object_id": 269,
+      "op_id": 279,
+      "object_name": "Hydraulic_Hoses",
+      "op_name": "tube",
+      "end": "start",
+      "endpoint_yup": [
+        -2,
+        129.5,
+        -31
+      ],
+      "seated": true,
+      "gap_mm": 2.05834,
+      "penetration_mm": 0,
+      "nearest_target_label": "Kitbash_Manifold",
+      "correction_delta_yup": [
+        1.52429,
+        -1.83924,
+        1.90723
+      ]
+    },
+    {
+      "object_id": 269,
+      "op_id": 279,
+      "object_name": "Hydraulic_Hoses",
+      "op_name": "tube",
+      "end": "end",
+      "endpoint_yup": [
+        6.5,
+        125,
+        -41.5
+      ],
+      "seated": true,
+      "gap_mm": 0,
+      "penetration_mm": 0.418022,
+      "nearest_target_label": "Crane_Winch",
+      "correction_delta_yup": [
+        0,
+        -0.295586,
+        -0.295586
+      ]
+    }
+  ],
+  "mirror_seams": [
+    {
+      "object_id": 232,
+      "op_id": 236,
+      "object_name": "Crane_Winch",
+      "op_name": "cylinder_copy",
+      "axis": 0,
+      "kind": "mirror_near_gap_sliver",
+      "seam_dist_mm": 0.4
+    }
+  ],
+  "warnings": []
+}
