@@ -148,7 +148,20 @@ enum class TubeRibStyle : uint8_t {
 enum class TubeStructMode : uint8_t {
     Solid = 0,
     CoilSpring,
-    WireBundle
+    WireBundle,
+    Loft = 3
+};
+
+inline constexpr uint32_t kMaxLoftStations = 16u;
+inline constexpr uint32_t kMaxLoftVerts = 32u;
+
+struct TubeLoftStation {
+    float u = 0.0f;
+    float scale_x = 1.0f;
+    float scale_y = 1.0f;
+    float roll_rad = 0.0f;
+    float round_v = 0.0f;
+    std::vector<std::array<float, 3>> verts; // normalized 2D coords [x, y, fillet_r]
 };
 
 enum class TubeFittingKind : uint8_t {
@@ -385,6 +398,7 @@ struct CsgOpNode {
     float tube_bundle_gap_mm = 0.35f;
     float tube_bundle_sub_twist_mm = -22.0f;
     float tube_bundle_sub_gap_mm = 0.12f;
+    std::vector<TubeLoftStation> tube_loft_stations;
     uint8_t tube_cap_start = 0u; // 0=round, 1=flat
     uint8_t tube_cap_end = 0u;
     PipeJointKind pipe_joint_kind = PipeJointKind::None;
@@ -416,6 +430,7 @@ struct GroupDef {
 struct ObjectNode {
     uint32_t id = 0;
     uint32_t cid = 0;
+    uint32_t parent_id = 0; // 0 = scene root; otherwise id of parent folder ObjectNode
     std::string type = "csg";
     std::string name;
     uint32_t res = 56;
@@ -423,6 +438,8 @@ struct ObjectNode {
     uint32_t mid2 = 1;
     bool visible = true;
     bool locked = false;
+
+    bool is_folder() const noexcept { return type == "folder"; }
 
     TransformTrs transform{};
     bool has_t = false;
@@ -524,6 +541,32 @@ bool evaluate_curve_polyline_for_op(const CsgOpNode& op,
                                     bool& out_closed,
                                     uint32_t subdivisions_per_span = 12u);
 
+struct EvaluatedTubeWorldFrame {
+    std::array<float, 3> pos_world{0.0f, 0.0f, 0.0f};
+    std::array<float, 3> tangent_world{0.0f, 0.0f, 1.0f};
+    std::array<float, 3> normal_world{1.0f, 0.0f, 0.0f};
+    std::array<float, 3> binormal_world{0.0f, 1.0f, 0.0f};
+    float radius_mm = 2.0f;
+    float u = 0.0f;
+    bool valid = false;
+};
+
+void ensure_default_loft_stations(CsgOpNode& op);
+void normalize_loft_stations(CsgOpNode& op, int32_t* track_station_idx = nullptr);
+TubeLoftStation interpolate_loft_station_at_u(const CsgOpNode& op, float u);
+int32_t insert_loft_station_sorted(CsgOpNode& op, float u);
+bool sample_tube_spine_world(const SceneDocument& doc,
+                             uint32_t object_id,
+                             const CsgOpNode& op,
+                             uint32_t subdivisions_per_span,
+                             std::vector<EvaluatedTubeWorldFrame>& out_frames) noexcept;
+bool evaluate_tube_loft_station_world_frame(const SceneDocument& doc,
+                                            uint32_t object_id,
+                                            const CsgOpNode& op,
+                                            float u,
+                                            float roll_rad,
+                                            EvaluatedTubeWorldFrame& out_frame) noexcept;
+
 std::vector<TransformTrs> generate_array_object_transforms(const SceneDocument& doc,
                                                            uint32_t object_id,
                                                            std::string* out_diag = nullptr);
@@ -565,5 +608,105 @@ uint32_t add_paint_op_to_object(SceneDocument& doc,
                                 bool affect_pbr,
                                 const std::vector<StrokeSampleNode>& world_yup_samples,
                                 uint32_t* out_obj_id = nullptr);
+
+// P-043: Единый источник истины для иерархии папок, пивотов и мульти-выделения
+struct ResolvedObjectInfo {
+    uint32_t id = 0;
+    uint32_t parent_id = 0;
+    uint32_t depth = 0;
+    bool is_folder = false;
+    bool eff_visible = true;
+    bool eff_locked = false;
+    bool had_nonuniform_parent_warning = false;
+    TransformTrs world_trs{};
+    TransformTrs parent_world_trs{};
+};
+
+using ObjectHierarchyTable = std::vector<ResolvedObjectInfo>;
+
+ObjectHierarchyTable resolve_object_hierarchy(const SceneDocument& doc);
+const ResolvedObjectInfo* find_resolved_object(const ObjectHierarchyTable& tbl, uint32_t object_id) noexcept;
+TransformTrs compose_transform_trs(const TransformTrs& parent_w,
+                                   const TransformTrs& child_local,
+                                   bool* out_nonuniform_warning = nullptr) noexcept;
+TransformTrs world_to_parent_local_transform(const TransformTrs& parent_w,
+                                             const TransformTrs& world_trs) noexcept;
+TransformTrs effective_object_world_transform(const SceneDocument& doc, uint32_t object_id) noexcept;
+bool world_to_object_local_point(const SceneDocument& doc,
+                                 uint32_t object_id,
+                                 const std::array<float, 3>& world_yup,
+                                 std::array<float, 3>& out_local,
+                                 std::array<double, 3>* out_scale = nullptr) noexcept;
+bool object_local_to_world_point(const SceneDocument& doc,
+                                 uint32_t object_id,
+                                 const std::array<float, 3>& local_pos,
+                                 std::array<float, 3>& out_world_yup) noexcept;
+
+bool is_object_ancestor(const SceneDocument& doc, uint32_t maybe_ancestor_id, uint32_t node_id) noexcept;
+std::vector<uint32_t> collect_object_subtree_ids(const SceneDocument& doc, uint32_t root_id);
+std::vector<uint32_t> filter_object_selection_roots(const SceneDocument& doc,
+                                                    const std::vector<uint32_t>& selected_ids);
+std::vector<uint32_t> filter_op_selection_roots(const std::vector<CsgOpNode>& ops,
+                                                const std::vector<uint32_t>& selected_op_ids);
+std::vector<uint32_t> filter_op_selection_roots(const GroupDef& grp,
+                                                const std::vector<uint32_t>& selected_op_ids);
+
+struct SelectionState;
+void normalize_selection(const SceneDocument& doc, SelectionState& sel);
+
+uint32_t count_non_folder_objects(const SceneDocument& doc) noexcept;
+uint32_t count_geometry_ops_in_group(const GroupDef& grp) noexcept;
+uint32_t add_folder_object(SceneDocument& doc, const std::string& name = "", uint32_t parent_id = 0);
+uint32_t group_objects_into_folder(SceneDocument& doc,
+                                   const std::vector<uint32_t>& object_ids,
+                                   const std::string& name = "",
+                                   bool center_pivot = true);
+bool reparent_object(SceneDocument& doc,
+                     uint32_t object_id,
+                     uint32_t new_parent_id,
+                     bool preserve_world_transform = true);
+bool reorder_object_relative(SceneDocument& doc,
+                             uint32_t drag_id,
+                             uint32_t target_id,
+                             int placement, // -1 before target, 0 inside target folder, +1 after target
+                             bool preserve_world_transform = true);
+bool ungroup_folder(SceneDocument& doc,
+                    uint32_t folder_id,
+                    std::vector<uint32_t>* out_lifted_ids = nullptr);
+bool move_folder_pivot_preserving_children(SceneDocument& doc,
+                                           uint32_t folder_id,
+                                           const TransformTrs& new_folder_world_trs);
+bool duplicate_object_subtree(SceneDocument& doc,
+                              uint32_t root_id,
+                              bool unique_groups,
+                              uint32_t* out_new_root_id = nullptr);
+
+// P-043: CSG Stack Pass-through Folder vs CSG Scope Group helpers
+bool is_csg_scope_group(const CsgOpNode& op) noexcept;
+bool is_op_ancestor_in_tree(const std::vector<CsgOpNode>& ops,
+                            uint32_t maybe_ancestor_id,
+                            uint32_t target_id) noexcept;
+uint32_t count_enclosing_csg_scope_depth(const GroupDef& grp, uint32_t target_op_id) noexcept;
+uint32_t max_subtree_csg_scope_depth(const CsgOpNode& op) noexcept;
+uint32_t add_csg_folder_to_group(SceneDocument& doc,
+                                 GroupDef& grp,
+                                 uint32_t after_or_parent_id = 0,
+                                 const std::string& name = "Folder",
+                                 const std::string& mode = "",
+                                 float blend_mm = 0.0f);
+bool wrap_ops_in_csg_group(SceneDocument& doc,
+                           GroupDef& grp,
+                           const std::vector<uint32_t>& op_ids,
+                           const std::string& name = "",
+                           const std::string& mode = "",
+                           float blend_mm = 0.0f,
+                           uint32_t* out_grp_id = nullptr);
+bool ungroup_csg_group(GroupDef& grp,
+                       uint32_t group_op_id,
+                       std::vector<uint32_t>* out_lifted_ids = nullptr);
+bool move_op_relative_tree(GroupDef& grp,
+                           uint32_t drag_id,
+                           uint32_t target_id,
+                           int placement);
 
 } // namespace sdf_studio::doc

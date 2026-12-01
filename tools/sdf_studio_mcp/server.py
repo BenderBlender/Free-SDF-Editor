@@ -84,10 +84,10 @@ TOOLS: list[dict[str, Any]] = [
     {
         "name": "studio_apply_ops",
         "description": (
-            "Execute an atomic transaction of modeling operations (create_object, delete_object, duplicate_instance, "
-            "make_unique, rename_object, set_object_props, add_op, update_op, delete_op, move_op, duplicate_op, "
-            "wrap_group, bake_array, drop_to_floor, align_to_target). Uses World Y-up mm by default and supports "
-            "client_id / object_ref / op_ref chaining inside one batch."
+            "Execute an atomic transaction of modeling operations (create_object, create_folder, reparent_object, "
+            "ungroup_folder, delete_object, duplicate_instance, make_unique, rename_object, set_object_props, add_op, "
+            "update_op, delete_op, move_op, duplicate_op, wrap_group, bake_array, drop_to_floor, align_to_target). "
+            "Uses World Y-up mm by default and supports client_id / object_ref / op_ref / parent_ref chaining inside one batch."
         ),
         "inputSchema": {
             "type": "object",

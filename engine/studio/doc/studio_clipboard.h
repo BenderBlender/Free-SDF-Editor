@@ -51,7 +51,9 @@ public:
     const std::string& last_serialized() const noexcept { return last_serialized_; }
 
     bool copy_object(const SceneDocument& doc, uint32_t object_id, bool is_cut = false);
+    bool copy_objects(const SceneDocument& doc, const std::vector<uint32_t>& object_ids, bool is_cut = false);
     bool copy_op(const SceneDocument& doc, uint32_t object_id, uint32_t op_id, bool is_cut = false);
+    bool copy_ops(const SceneDocument& doc, uint32_t object_id, const std::vector<uint32_t>& op_ids, bool is_cut = false);
 
     bool paste_into(SceneDocument& doc,
                     SelectionState& sel,

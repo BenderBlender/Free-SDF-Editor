@@ -698,8 +698,12 @@ StudioQaReport run_studio_qa(const doc::SceneDocument& doc, const QaOptions& opt
     std::vector<BodyEval> bodies;
     // Compile each visible object individually so we preserve clean group CSG / subtraction semantics per body,
     // and split mirror/array copies into independent bodies whenever they are geometrically disjoint.
-    for (const auto& obj : doc.objects) {
-        if (!obj.visible) continue;
+    const doc::ObjectHierarchyTable hierarchy = doc::resolve_object_hierarchy(doc);
+    for (size_t oi = 0; oi < doc.objects.size(); ++oi) {
+        const auto& obj = doc.objects[oi];
+        if (obj.is_folder()) continue;
+        const auto& rinfo = hierarchy[oi];
+        if (!rinfo.eff_visible) continue;
         doc::SceneDocument single = doc::make_blank_studio_document();
         single.z_up_coords = doc.z_up_coords;
         single.materials = doc.materials;
@@ -708,7 +712,11 @@ StudioQaReport run_studio_qa(const doc::SceneDocument& doc, const QaOptions& opt
         single.groups.clear();
         const auto* grp = doc::find_group_by_cid(doc, obj.cid);
         if (!grp) continue;
-        single.objects.push_back(obj);
+        doc::ObjectNode wobj = obj;
+        wobj.parent_id = 0u;
+        wobj.transform = rinfo.world_trs;
+        wobj.has_t = wobj.has_r = wobj.has_s = true;
+        single.objects.push_back(std::move(wobj));
         single.groups.push_back(*grp);
 
         auto comp = doc::compile_document(single);

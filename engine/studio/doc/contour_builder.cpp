@@ -742,16 +742,202 @@ ContourBuildResult build_bpoly_contour(const CsgOpNode& node,
     const double mean_s = 0.5 * (std::abs(sx_obj) + std::abs(sy_obj));
     for (double& r : vr_vals) r *= mean_s;
 
+    std::vector<double> vsmooth_vals;
+    if (const auto* vsf = find_extra(node, "v_smooth")) {
+        vsmooth_vals = parse_number_list(vsf->value);
+    }
+    std::vector<double> vhandle_vals;
+    if (const auto* vhf = find_extra(node, "v_handles")) {
+        vhandle_vals = parse_number_list(vhf->value);
+    }
+
+    auto build_mixed_spline_loop = [&](const std::vector<Pt2>& lp,
+                                       const std::vector<double>& loop_vr,
+                                       const std::vector<bool>& loop_smooth,
+                                       const std::vector<std::array<Pt2, 2>>& loop_h,
+                                       bool has_explicit_handles) -> std::vector<Pt2> {
+        const size_t n = lp.size();
+        if (n < 3u) return lp;
+
+        // Sharp-corner fillet trims ONLY for vertices with !smooth[i] && loop_vr[i] > 1e-4
+        std::vector<double> t_req(n, 0.0);
+        std::vector<double> half_ang(n, 0.5 * kPi);
+        std::vector<Pt2> u_vec(n), w_vec(n);
+        std::vector<double> edge_len(n, 0.0);
+        for (size_t i = 0; i < n; ++i) {
+            const Pt2& A = lp[(i + n - 1u) % n];
+            const Pt2& P = lp[i];
+            const Pt2& B = lp[(i + 1u) % n];
+            const double ux = A.x - P.x, uy = A.y - P.y;
+            const double wx = B.x - P.x, wy = B.y - P.y;
+            const double lu = std::hypot(ux, uy);
+            const double lw = std::hypot(wx, wy);
+            edge_len[i] = lw;
+            if (lu <= 1e-6 || lw <= 1e-6) continue;
+            u_vec[i] = {ux / lu, uy / lu};
+            w_vec[i] = {wx / lw, wy / lw};
+            const double dot_uw = std::clamp(u_vec[i].x * w_vec[i].x + u_vec[i].y * w_vec[i].y, -1.0, 1.0);
+            const double theta = std::acos(dot_uw);
+            half_ang[i] = 0.5 * theta;
+            if (!loop_smooth[i] && loop_vr[i] > 1e-4 && theta < kPi - 1e-3 && theta > 1e-3) {
+                t_req[i] = loop_vr[i] / std::tan(0.5 * theta);
+            }
+        }
+        for (size_t i = 0; i < n; ++i) {
+            const size_t j = (i + 1u) % n;
+            const double L = edge_len[i];
+            if (L <= 1e-6) {
+                t_req[i] = 0.0;
+                t_req[j] = 0.0;
+                continue;
+            }
+            const double sum_t = t_req[i] + t_req[j];
+            if (sum_t > 0.94 * L) {
+                const double scale = (0.94 * L) / sum_t;
+                t_req[i] *= scale;
+                t_req[j] *= scale;
+            }
+        }
+
+        std::vector<Pt2> entry_pt = lp;
+        std::vector<Pt2> exit_pt = lp;
+        std::vector<std::vector<Pt2>> corner_arcs(n);
+        for (size_t i = 0; i < n; ++i) {
+            const double t = t_req[i];
+            if (t <= 1e-4 || loop_smooth[i]) {
+                corner_arcs[i].push_back(lp[i]);
+                continue;
+            }
+            const double ha = half_ang[i];
+            const double sin_ha = std::sin(ha);
+            const double tan_ha = std::tan(ha);
+            if (sin_ha <= 1e-4 || tan_ha <= 1e-4) {
+                corner_arcs[i].push_back(lp[i]);
+                continue;
+            }
+            const double r_eff = t * tan_ha;
+            const Pt2 t1{lp[i].x + u_vec[i].x * t, lp[i].y + u_vec[i].y * t};
+            const Pt2 t2{lp[i].x + w_vec[i].x * t, lp[i].y + w_vec[i].y * t};
+            double bx = u_vec[i].x + w_vec[i].x;
+            double by = u_vec[i].y + w_vec[i].y;
+            const double bl = std::hypot(bx, by);
+            if (bl <= 1e-6) {
+                corner_arcs[i].push_back(lp[i]);
+                continue;
+            }
+            bx /= bl;
+            by /= bl;
+            const double d_c = r_eff / sin_ha;
+            const Pt2 cen{lp[i].x + bx * d_c, lp[i].y + by * d_c};
+            const double a1 = std::atan2(t1.y - cen.y, t1.x - cen.x);
+            const double a2 = std::atan2(t2.y - cen.y, t2.x - cen.x);
+            double da = a2 - a1;
+            while (da > kPi) da -= 2.0 * kPi;
+            while (da < -kPi) da += 2.0 * kPi;
+            const int segs = std::clamp(static_cast<int>(std::ceil(std::abs(da) * 8.0 / kPi)), 3, 14);
+            for (int s = 0; s <= segs; ++s) {
+                const double ang = a1 + da * (static_cast<double>(s) / static_cast<double>(segs));
+                corner_arcs[i].push_back(Pt2{cen.x + r_eff * std::cos(ang), cen.y + r_eff * std::sin(ang)});
+            }
+            entry_pt[i] = corner_arcs[i].front();
+            exit_pt[i] = corner_arcs[i].back();
+        }
+
+        // Compute C1 Catmull-Rom / explicit Bezier handles per vertex
+        std::vector<Pt2> in_h(n, Pt2{0.0, 0.0});
+        std::vector<Pt2> out_h(n, Pt2{0.0, 0.0});
+        for (size_t i = 0; i < n; ++i) {
+            const Pt2 hi = loop_h[i][0];
+            const Pt2 ho = loop_h[i][1];
+            const bool has_h_i = has_explicit_handles &&
+                (std::hypot(hi.x, hi.y) > 1e-4 || std::hypot(ho.x, ho.y) > 1e-4);
+            if (has_h_i) {
+                in_h[i] = hi;
+                out_h[i] = ho;
+            } else if (loop_smooth[i]) {
+                const Pt2& prev_p = exit_pt[(i + n - 1u) % n];
+                const Pt2& next_p = entry_pt[(i + 1u) % n];
+                const double tx = next_p.x - prev_p.x;
+                const double ty = next_p.y - prev_p.y;
+                const double tl = std::hypot(tx, ty);
+                if (tl > 1e-5) {
+                    const double dx = tx / tl;
+                    const double dy = ty / tl;
+                    const double l_in = std::hypot(lp[i].x - prev_p.x, lp[i].y - prev_p.y);
+                    const double l_out = std::hypot(next_p.x - lp[i].x, next_p.y - lp[i].y);
+                    const double r_factor = (loop_vr[i] > 1e-4)
+                        ? std::clamp(0.18 + 0.06 * std::min(loop_vr[i], 4.0), 0.18, 0.42)
+                        : 0.34;
+                    in_h[i] = Pt2{-dx * std::min(r_factor * l_in, 0.42 * l_in),
+                                  -dy * std::min(r_factor * l_in, 0.42 * l_in)};
+                    out_h[i] = Pt2{dx * std::min(r_factor * l_out, 0.42 * l_out),
+                                   dy * std::min(r_factor * l_out, 0.42 * l_out)};
+                }
+            }
+        }
+
+        const double tol = std::clamp(0.06 * std::max(0.25, mean_s), 0.02, 0.25);
+        std::vector<Pt2> out;
+        out.reserve(n * 14u);
+        auto push_unique = [&](const Pt2& pt) {
+            if (out.empty() || std::hypot(pt.x - out.back().x, pt.y - out.back().y) > 1e-5) {
+                out.push_back(pt);
+            }
+        };
+        for (size_t i = 0; i < n; ++i) {
+            const size_t j = (i + 1u) % n;
+            for (const Pt2& ap : corner_arcs[i]) push_unique(ap);
+            const Pt2 p0 = exit_pt[i];
+            const Pt2 p1 = entry_pt[j];
+            const bool curved_edge =
+                loop_smooth[i] || loop_smooth[j] ||
+                (std::hypot(out_h[i].x, out_h[i].y) > 1e-4) ||
+                (std::hypot(in_h[j].x, in_h[j].y) > 1e-4);
+            if (curved_edge) {
+                const Pt2 c1{p0.x + out_h[i].x, p0.y + out_h[i].y};
+                const Pt2 c2{p1.x + in_h[j].x, p1.y + in_h[j].y};
+                append_cubic_flatten(p0, c1, c2, p1, tol, out);
+            } else {
+                push_unique(p1);
+            }
+        }
+        if (out.size() >= 2u && std::hypot(out.front().x - out.back().x, out.front().y - out.back().y) <= 1e-5) {
+            out.pop_back();
+        }
+        return out;
+    };
+
     std::vector<std::vector<Pt2>> final_loops;
     final_loops.reserve(raw_loops.size());
     size_t v_cursor = 0u;
     for (const auto& lp : raw_loops) {
         std::vector<double> loop_vr(lp.size(), 0.0);
-        for (size_t i = 0; i < lp.size() && (v_cursor + i) < vr_vals.size(); ++i) {
-            loop_vr[i] = vr_vals[v_cursor + i];
+        std::vector<bool> loop_smooth(lp.size(), false);
+        std::vector<std::array<Pt2, 2>> loop_h(lp.size(), {Pt2{0.0, 0.0}, Pt2{0.0, 0.0}});
+        bool any_spline = false;
+        bool any_explicit_h = false;
+        for (size_t i = 0; i < lp.size(); ++i) {
+            const size_t gi = v_cursor + i;
+            if (gi < vr_vals.size()) loop_vr[i] = vr_vals[gi];
+            if (gi < vsmooth_vals.size() && std::abs(vsmooth_vals[gi]) > 0.5) {
+                loop_smooth[i] = true;
+                any_spline = true;
+            }
+            const size_t hi = gi * 4u;
+            if (hi + 3u < vhandle_vals.size()) {
+                loop_h[i][0] = Pt2{vhandle_vals[hi + 0u] * sx_obj, vhandle_vals[hi + 1u] * sy_obj};
+                loop_h[i][1] = Pt2{vhandle_vals[hi + 2u] * sx_obj, vhandle_vals[hi + 3u] * sy_obj};
+                if (std::hypot(loop_h[i][0].x, loop_h[i][0].y) > 1e-4 ||
+                    std::hypot(loop_h[i][1].x, loop_h[i][1].y) > 1e-4) {
+                    any_spline = true;
+                    any_explicit_h = true;
+                }
+            }
         }
         v_cursor += lp.size();
-        auto filleted = fillet_closed_loop(lp, loop_vr);
+        auto filleted = any_spline
+            ? build_mixed_spline_loop(lp, loop_vr, loop_smooth, loop_h, any_explicit_h)
+            : fillet_closed_loop(lp, loop_vr);
         if (axis_revolve_mirror) {
             double mn_x = 1e30;
             for (const auto& pt : filleted) mn_x = std::min(mn_x, pt.x);
@@ -1094,6 +1280,75 @@ std::vector<sdf_engine::ContourSegGPU> build_periodic_segment_profile(
             }
         }
     }
+    return out;
+}
+
+ContourBuildResult build_loft_station_contour(
+    const std::vector<std::array<float, 3>>& outer_verts,
+    float station_round_v) {
+    constexpr size_t kMaxSegs = 32u;
+    std::vector<std::array<float, 3>> src = outer_verts;
+    if (src.size() < 3u) {
+        src.clear();
+        for (int i = 0; i < 8; ++i) {
+            const float a = (2.0f * 3.14159265f * float(i)) / 8.0f;
+            src.push_back({std::cos(a), std::sin(a), 0.20f});
+        }
+    }
+    if (station_round_v > 1e-4f) {
+        for (auto& v : src) {
+            v[2] = std::max(v[2], station_round_v * 0.45f);
+        }
+    }
+    ContourBuildResult res = build_custom_loops_contour(src, {}, 1.0, 1.0, false);
+    if (!res.valid || res.segments.empty()) {
+        std::vector<std::array<float, 3>> fb;
+        for (int i = 0; i < 8; ++i) {
+            const float a = (2.0f * 3.14159265f * float(i)) / 8.0f;
+            fb.push_back({std::cos(a), std::sin(a), 0.0f});
+        }
+        res = build_custom_loops_contour(fb, {}, 1.0, 1.0, false);
+    }
+    if (res.segments.size() <= kMaxSegs) {
+        return res;
+    }
+
+    // Arc-length resample down to <= kMaxSegs closed polyline segments so GPU station limit holds.
+    std::vector<double> cum;
+    cum.reserve(res.segments.size() + 1u);
+    cum.push_back(0.0);
+    for (const auto& s : res.segments) {
+        const double dl = std::hypot(double(s.bx - s.ax), double(s.by - s.ay));
+        cum.push_back(cum.back() + std::max(1e-7, dl));
+    }
+    const double total = std::max(1e-6, cum.back());
+    std::vector<std::pair<float, float>> poly;
+    poly.reserve(kMaxSegs);
+    size_t si = 0u;
+    for (size_t k = 0u; k < kMaxSegs; ++k) {
+        const double target = total * (double(k) / double(kMaxSegs));
+        while (si + 1u < res.segments.size() && cum[si + 1u] < target) ++si;
+        const double seg_len = std::max(1e-7, cum[si + 1u] - cum[si]);
+        const double f = std::clamp((target - cum[si]) / seg_len, 0.0, 1.0);
+        const auto& s = res.segments[si];
+        poly.push_back({static_cast<float>(double(s.ax) + (double(s.bx) - double(s.ax)) * f),
+                        static_cast<float>(double(s.ay) + (double(s.by) - double(s.ay)) * f)});
+    }
+    ContourBuildResult out{};
+    out.segments.reserve(kMaxSegs);
+    float mn_x = 1e9f, mx_x = -1e9f, mn_y = 1e9f, mx_y = -1e9f;
+    for (size_t k = 0u; k < kMaxSegs; ++k) {
+        const auto& a = poly[k];
+        const auto& b = poly[(k + 1u) % kMaxSegs];
+        out.segments.push_back({a.first, a.second, b.first, b.second});
+        mn_x = std::min(mn_x, a.first);
+        mx_x = std::max(mx_x, a.first);
+        mn_y = std::min(mn_y, a.second);
+        mx_y = std::max(mx_y, a.second);
+    }
+    out.bbox_w = std::max(0.05f, mx_x - mn_x);
+    out.bbox_h = std::max(0.05f, mx_y - mn_y);
+    out.valid = !out.segments.empty();
     return out;
 }
 

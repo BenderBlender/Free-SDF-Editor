@@ -91,11 +91,12 @@ bool world_yup_point_to_op_local(const doc::SceneDocument& doc,
     std::reverse(chain.begin(), chain.end()); // root ancestor .. target_op
 
     std::array<float, 3> p = yup_to_doc_pos(p_yup, doc.z_up_coords);
-    // Invert ObjectNode TRS
-    for (int a = 0; a < 3; ++a) p[a] -= obj.transform.t[a];
-    p = mat3_mul_vec(mat3_transpose(obj.transform.r), p);
+    // Invert effective world ObjectNode TRS (honoring folder ancestors)
+    const doc::TransformTrs obj_w = doc::effective_object_world_transform(doc, obj.id);
+    for (int a = 0; a < 3; ++a) p[a] -= obj_w.t[a];
+    p = mat3_mul_vec(mat3_transpose(obj_w.r), p);
     for (int a = 0; a < 3; ++a) {
-        const float s = (std::abs(obj.transform.s[a]) < 1e-4f) ? (obj.transform.s[a] < 0.0f ? -1e-4f : 1e-4f) : obj.transform.s[a];
+        const float s = (std::abs(obj_w.s[a]) < 1e-4f) ? (obj_w.s[a] < 0.0f ? -1e-4f : 1e-4f) : obj_w.s[a];
         p[a] /= s;
     }
     // Invert group ancestors then target op (for target op tube points, DocumentCompiler scales by ObjectNode::s only, NOT op.s!)
@@ -114,16 +115,18 @@ bool world_yup_point_to_op_local(const doc::SceneDocument& doc,
     return true;
 }
 
-void build_parent_frame(const doc::ObjectNode& obj,
+void build_parent_frame(const doc::SceneDocument& doc,
+                        const doc::ObjectNode& obj,
                         const doc::GroupDef& grp,
                         uint32_t parent_group_op_id,
                         uint32_t target_op_id,
                         std::array<float, 3>& out_t,
                         std::array<float, 9>& out_r,
                         std::array<float, 3>& out_s) {
-    out_t = obj.transform.t;
-    out_r = obj.transform.r;
-    out_s = obj.transform.s;
+    const doc::TransformTrs obj_w = doc::effective_object_world_transform(doc, obj.id);
+    out_t = obj_w.t;
+    out_r = obj_w.r;
+    out_s = obj_w.s;
     std::vector<const doc::CsgOpNode*> anc;
     auto find_anc = [&](const auto& self_fn, const std::vector<doc::CsgOpNode>& list, uint32_t goal, bool include_goal) -> bool {
         for (const auto& op : list) {
@@ -199,6 +202,35 @@ bool apply_object_transform_fields(const JsonValue& j,
     return true;
 }
 
+bool apply_object_node_transform_fields(const doc::SceneDocument& doc,
+                                        doc::ObjectNode& obj,
+                                        const JsonValue& j,
+                                        std::string& err) {
+    const std::string space = lower_ascii(j.str("coord_space", "world_yup"));
+    const bool use_world = (obj.parent_id != 0u) && (space == "world_yup" || space == "doc_zup");
+    if (use_world) {
+        const doc::TransformTrs parent_w = doc::effective_object_world_transform(doc, obj.parent_id);
+        doc::TransformTrs world_tr = doc::compose_transform_trs(parent_w, obj.transform);
+        if (!apply_object_transform_fields(j, world_tr, doc.z_up_coords, &obj.has_t, &obj.has_r, &obj.has_s, err)) {
+            return false;
+        }
+        obj.transform = doc::world_to_parent_local_transform(parent_w, world_tr);
+    } else {
+        if (!apply_object_transform_fields(j, obj.transform, doc.z_up_coords, &obj.has_t, &obj.has_r, &obj.has_s, err)) {
+            return false;
+        }
+    }
+    if (obj.is_folder()) {
+        obj.scale_policy = doc::KitbashScalePolicy::UniformOnly;
+        const float u = std::max(0.05f, std::cbrt(
+            std::max(1e-4f, obj.transform.s[0]) *
+            std::max(1e-4f, obj.transform.s[1]) *
+            std::max(1e-4f, obj.transform.s[2])));
+        obj.transform.s = {u, u, u};
+    }
+    return true;
+}
+
 bool apply_op_transform_fields(const doc::SceneDocument& doc,
                                const doc::ObjectNode& obj,
                                const doc::GroupDef& grp,
@@ -218,7 +250,7 @@ bool apply_op_transform_fields(const doc::SceneDocument& doc,
     std::array<float, 9> p_r{1,0,0, 0,1,0, 0,0,1};
     std::array<float, 3> p_s{1, 1, 1};
     if (is_world_yup) {
-        build_parent_frame(obj, grp, parent_group_op_id, target_op_id, p_t, p_r, p_s);
+        build_parent_frame(doc, obj, grp, parent_group_op_id, target_op_id, p_t, p_r, p_s);
     }
     const auto safe_s = [](float s) noexcept { return (std::abs(s) < 1e-4f) ? (s < 0.0f ? -1e-4f : 1e-4f) : s; };
 
@@ -714,28 +746,39 @@ JsonValue AgentSession::cmd_doc_open_inspect(const JsonValue& args) {
         return jo;
     };
 
+    const auto hierarchy = doc::resolve_object_hierarchy(doc);
     JsonValue jobjs = JsonValue::array();
-    for (const auto& obj : doc.objects) {
+    for (size_t oi = 0; oi < doc.objects.size(); ++oi) {
+        const auto& obj = doc.objects[oi];
         if (filter_obj_id != 0u && obj.id != filter_obj_id) continue;
+        const auto& rinfo = hierarchy[oi];
         JsonValue jo = JsonValue::object();
         jo.set("object_id", JsonValue::integer(obj.id));
-        jo.set("cid", JsonValue::integer(obj.cid));
-        jo.set("cid_users", JsonValue::integer(doc::count_cid_users(doc, obj.cid)));
+        jo.set("parent_id", JsonValue::integer(obj.parent_id));
+        jo.set("type", JsonValue::string(obj.type));
+        jo.set("is_folder", JsonValue::boolean(obj.is_folder()));
+        jo.set("cid", JsonValue::integer(obj.is_folder() ? 0u : obj.cid));
+        jo.set("cid_users", JsonValue::integer(obj.is_folder() ? 0u : doc::count_cid_users(doc, obj.cid)));
         jo.set("name", JsonValue::string(obj.name));
         jo.set("res", JsonValue::integer(obj.res));
         jo.set("mid", JsonValue::integer(obj.mid));
         jo.set("mid2", JsonValue::integer(obj.mid2));
         jo.set("visible", JsonValue::boolean(obj.visible));
+        jo.set("eff_visible", JsonValue::boolean(rinfo.eff_visible));
         jo.set("locked", JsonValue::boolean(obj.locked));
-        jo.set("pos_yup", JsonValue::vec3(doc_to_yup_pos(obj.transform.t, doc.z_up_coords)));
-        jo.set("euler_deg_yup", JsonValue::vec3(basis_to_euler_deg(doc_rot_to_yup(obj.transform.r, doc.z_up_coords))));
-        jo.set("scale_yup", JsonValue::vec3(doc_to_yup_extents(obj.transform.s, doc.z_up_coords)));
+        jo.set("eff_locked", JsonValue::boolean(rinfo.eff_locked));
+        jo.set("pos_yup", JsonValue::vec3(doc_to_yup_pos(rinfo.world_trs.t, doc.z_up_coords)));
+        jo.set("euler_deg_yup", JsonValue::vec3(basis_to_euler_deg(doc_rot_to_yup(rinfo.world_trs.r, doc.z_up_coords))));
+        jo.set("scale_yup", JsonValue::vec3(doc_to_yup_extents(rinfo.world_trs.s, doc.z_up_coords)));
+        if (rinfo.parent_id != 0u) {
+            jo.set("local_pos_yup", JsonValue::vec3(doc_to_yup_pos(obj.transform.t, doc.z_up_coords)));
+        }
         const auto bit = obnds.find(obj.id);
         if (bit != obnds.end() && bit->second.has) {
             jo.set("bounds_min_yup", JsonValue::vec3(bit->second.mn));
             jo.set("bounds_max_yup", JsonValue::vec3(bit->second.mx));
         }
-        if (inc_ops) {
+        if (inc_ops && !obj.is_folder()) {
             if (const auto* grp = doc::find_group_by_cid(doc, obj.cid)) {
                 JsonValue jops = JsonValue::array();
                 for (const auto& op : grp->ops) jops.push(serialize_op(serialize_op, op));
@@ -855,7 +898,10 @@ JsonValue AgentSession::cmd_apply_ops(const JsonValue& args) {
     const bool default_isolate = args.flag("isolate_shared_group", false);
     const bool allow_shared = args.flag("allow_shared_group_edit", false);
     auto check_shared_safe = [&](doc::ObjectNode* obj, const JsonValue& step) -> bool {
-        if (!obj) return false;
+        if (!obj || obj->is_folder()) {
+            err = "Object not found or is a folder";
+            return false;
+        }
         if (doc::count_cid_users(doc, obj->cid) <= 1u) return true;
         if (step.flag("isolate_instance", default_isolate)) {
             return doc::make_object_unique(doc, obj->id);
@@ -890,9 +936,17 @@ JsonValue AgentSession::cmd_apply_ops(const JsonValue& args) {
             if (step.contains("mid2")) obj->mid2 = step.u32("mid2", 1u);
             if (step.contains("visible")) obj->visible = step.flag("visible", true);
             if (step.contains("locked")) obj->locked = step.flag("locked", false);
+            if (step.contains("parent_id") || step.contains("parent_ref")) {
+                const uint32_t pid = resolve_id(step, "parent_id", "parent_ref");
+                if (pid != 0u && !doc::reparent_object(doc, obj_id, pid, false)) {
+                    return rollback("Failed assigning parent_id=" + std::to_string(pid));
+                }
+                obj = doc::find_object(doc, obj_id);
+                grp = obj ? doc::find_group_by_cid(doc, obj->cid) : nullptr;
+            }
 
             // Pos/Rot/ObjScale -> ObjectNode::transform; Primitive Size/Radius/Height -> root CsgOpNode
-            if (!apply_object_transform_fields(step, obj->transform, doc.z_up_coords, &obj->has_t, &obj->has_r, &obj->has_s, err)) {
+            if (!apply_object_node_transform_fields(doc, *obj, step, err)) {
                 return rollback(err);
             }
             if (step.contains("op_size_mm") || step.contains("size_mm") || step.contains("half_size_mm") ||
@@ -913,6 +967,46 @@ JsonValue AgentSession::cmd_apply_ops(const JsonValue& args) {
             if (!cid_ref.empty()) id_map[cid_ref] = obj_id;
             const std::string op_ref = step.str("op_client_id");
             if (!op_ref.empty()) id_map[op_ref] = op_id;
+        } else if (action == "create_folder") {
+            const std::string name = step.str("name", doc::make_unique_numbered_object_name(doc, "Folder"));
+            const uint32_t pid = resolve_id(step, "parent_id", "parent_ref");
+            std::vector<uint32_t> child_ids;
+            if (const auto* ids_j = step.get("object_ids"); ids_j && ids_j->is_array()) {
+                for (const auto& iv : ids_j->arr) {
+                    if (iv.is_string()) {
+                        const auto it = id_map.find(iv.as_string());
+                        if (it != id_map.end()) child_ids.push_back(it->second);
+                    } else if (iv.as_u32() > 0u) {
+                        child_ids.push_back(iv.as_u32());
+                    }
+                }
+            }
+            const bool center_pivot = step.flag("center_pivot", false);
+            const uint32_t fid = child_ids.empty()
+                ? doc::add_folder_object(doc, name, pid)
+                : doc::group_objects_into_folder(doc, child_ids, name, center_pivot);
+            if (fid == 0u) return rollback("create_folder failed");
+            if (!child_ids.empty() && pid != 0u) {
+                (void)doc::reparent_object(doc, fid, pid, true);
+            }
+            if (auto* fo = doc::find_object(doc, fid)) {
+                if (step.contains("visible")) fo->visible = step.flag("visible", true);
+                if (step.contains("locked")) fo->locked = step.flag("locked", false);
+                if (!apply_object_node_transform_fields(doc, *fo, step, err)) return rollback(err);
+            }
+            if (!cid_ref.empty()) id_map[cid_ref] = fid;
+        } else if (action == "reparent_object") {
+            const uint32_t obj_id = resolve_id(step, "object_id", "object_ref");
+            const uint32_t pid = resolve_id(step, "parent_id", "parent_ref");
+            const bool preserve_w = step.flag("preserve_world", true);
+            if (!doc::reparent_object(doc, obj_id, pid, preserve_w)) {
+                return rollback("reparent_object failed");
+            }
+        } else if (action == "ungroup_folder") {
+            const uint32_t fid = resolve_id(step, "object_id", "object_ref");
+            if (!doc::ungroup_folder(doc, fid)) {
+                return rollback("ungroup_folder failed");
+            }
         } else if (action == "delete_object") {
             const uint32_t obj_id = resolve_id(step, "object_id", "object_ref");
             if (!doc::delete_object(doc, obj_id)) return rollback("delete_object failed for id " + std::to_string(obj_id));
@@ -922,7 +1016,7 @@ JsonValue AgentSession::cmd_apply_ops(const JsonValue& args) {
             if (!doc::duplicate_object_instance(doc, obj_id, &new_id)) return rollback("duplicate_instance failed");
             if (auto* no = doc::find_object(doc, new_id)) {
                 if (step.contains("name")) no->name = step.str("name");
-                if (!apply_object_transform_fields(step, no->transform, doc.z_up_coords, &no->has_t, &no->has_r, &no->has_s, err)) return rollback(err);
+                if (!apply_object_node_transform_fields(doc, *no, step, err)) return rollback(err);
             }
             if (!cid_ref.empty()) id_map[cid_ref] = new_id;
         } else if (action == "make_unique") {
@@ -933,15 +1027,25 @@ JsonValue AgentSession::cmd_apply_ops(const JsonValue& args) {
             const uint32_t obj_id = resolve_id(step, "object_id", "object_ref");
             auto* obj = doc::find_object(doc, obj_id);
             if (!obj) return rollback("Object not found: " + std::to_string(obj_id));
+            if (step.contains("parent_id") || step.contains("parent_ref")) {
+                const uint32_t pid = resolve_id(step, "parent_id", "parent_ref");
+                if (!doc::reparent_object(doc, obj_id, pid, step.flag("preserve_world", true))) {
+                    return rollback("Failed reparenting object to parent_id=" + std::to_string(pid));
+                }
+                obj = doc::find_object(doc, obj_id);
+                if (!obj) return rollback("Object vanished after reparent");
+            }
             if (step.contains("name")) obj->name = step.str("name");
             if (step.contains("res")) obj->res = std::clamp(step.u32("res", obj->res), 16u, 192u);
             if (step.contains("mid")) obj->mid = step.u32("mid", obj->mid);
             if (step.contains("mid2")) obj->mid2 = step.u32("mid2", obj->mid2);
             if (step.contains("visible")) obj->visible = step.flag("visible", obj->visible);
             if (step.contains("locked")) obj->locked = step.flag("locked", obj->locked);
-            if (!apply_object_transform_fields(step, obj->transform, doc.z_up_coords, &obj->has_t, &obj->has_r, &obj->has_s, err)) return rollback(err);
-            if (const auto* arr_j = step.get("array"); arr_j && arr_j->is_object()) {
-                obj->has_array = apply_array_spec(*arr_j, obj->array, doc.z_up_coords);
+            if (!apply_object_node_transform_fields(doc, *obj, step, err)) return rollback(err);
+            if (!obj->is_folder()) {
+                if (const auto* arr_j = step.get("array"); arr_j && arr_j->is_object()) {
+                    obj->has_array = apply_array_spec(*arr_j, obj->array, doc.z_up_coords);
+                }
             }
         } else if (action == "add_op") {
             const uint32_t obj_id = resolve_id(step, "object_id", "object_ref");
@@ -1081,32 +1185,32 @@ JsonValue AgentSession::cmd_apply_ops(const JsonValue& args) {
             qopt.check_tube_endpoints = false;
             qopt.check_mirror_seams = false;
             const auto rep = run_studio_qa(doc, qopt);
-            bool found_src = false;
-            std::array<float, 3> smin{}, smax{};
-            for (const auto& b : rep.bodies) {
-                if (b.object_id != obj_id || b.empty_after_csg) continue;
-                if (!found_src) { smin = b.bounds_min_yup; smax = b.bounds_max_yup; found_src = true; }
-                else {
-                    for (int k = 0; k < 3; ++k) { smin[k] = std::min(smin[k], b.bounds_min_yup[k]); smax[k] = std::max(smax[k], b.bounds_max_yup[k]); }
+            const auto collect_id_bounds = [&](uint32_t root_id, std::array<float, 3>& out_mn, std::array<float, 3>& out_mx) -> bool {
+                const auto sub = doc::collect_object_subtree_ids(doc, root_id);
+                bool found = false;
+                for (const auto& b : rep.bodies) {
+                    if (b.empty_after_csg) continue;
+                    if (std::find(sub.begin(), sub.end(), b.object_id) == sub.end()) continue;
+                    if (!found) { out_mn = b.bounds_min_yup; out_mx = b.bounds_max_yup; found = true; }
+                    else {
+                        for (int k = 0; k < 3; ++k) {
+                            out_mn[k] = std::min(out_mn[k], b.bounds_min_yup[k]);
+                            out_mx[k] = std::max(out_mx[k], b.bounds_max_yup[k]);
+                        }
+                    }
                 }
-            }
-            if (!found_src) return rollback("Source object has no compiled surface bounds");
+                return found;
+            };
+            std::array<float, 3> smin{}, smax{};
+            if (!collect_id_bounds(obj_id, smin, smax)) return rollback("Source object has no compiled surface bounds");
             std::array<float, 3> shift{0, 0, 0};
             if (action == "drop_to_floor") {
                 const float fy = step.flt("floor_y_mm", 0.0f);
                 shift[1] = fy - smin[1];
             } else {
                 const uint32_t tgt_id = resolve_id(step, "target_object_id", "target_ref");
-                bool found_tgt = false;
                 std::array<float, 3> tmin{}, tmax{};
-                for (const auto& b : rep.bodies) {
-                    if (b.object_id != tgt_id || b.empty_after_csg) continue;
-                    if (!found_tgt) { tmin = b.bounds_min_yup; tmax = b.bounds_max_yup; found_tgt = true; }
-                    else {
-                        for (int k = 0; k < 3; ++k) { tmin[k] = std::min(tmin[k], b.bounds_min_yup[k]); tmax[k] = std::max(tmax[k], b.bounds_max_yup[k]); }
-                    }
-                }
-                if (!found_tgt) return rollback("target_object_id has no compiled surface bounds");
+                if (!collect_id_bounds(tgt_id, tmin, tmax)) return rollback("target_object_id has no compiled surface bounds");
                 const std::string mode = lower_ascii(step.str("mode", "on_top"));
                 const float gap = step.flt("gap_mm", 0.0f);
                 if (mode == "on_top") shift[1] = (tmax[1] + gap) - smin[1];
@@ -1121,9 +1225,18 @@ JsonValue AgentSession::cmd_apply_ops(const JsonValue& args) {
                 else return rollback("Unknown align_to_target mode: " + mode);
             }
             const auto ddoc = yup_to_doc_pos(shift, doc.z_up_coords);
-            obj->transform.t[0] += ddoc[0];
-            obj->transform.t[1] += ddoc[1];
-            obj->transform.t[2] += ddoc[2];
+            if (obj->parent_id != 0u) {
+                const doc::TransformTrs parent_w = doc::effective_object_world_transform(doc, obj->parent_id);
+                doc::TransformTrs wtr = doc::compose_transform_trs(parent_w, obj->transform);
+                wtr.t[0] += ddoc[0];
+                wtr.t[1] += ddoc[1];
+                wtr.t[2] += ddoc[2];
+                obj->transform = doc::world_to_parent_local_transform(parent_w, wtr);
+            } else {
+                obj->transform.t[0] += ddoc[0];
+                obj->transform.t[1] += ddoc[1];
+                obj->transform.t[2] += ddoc[2];
+            }
             obj->has_t = true;
         } else {
             return rollback("Unknown operation action: " + action);

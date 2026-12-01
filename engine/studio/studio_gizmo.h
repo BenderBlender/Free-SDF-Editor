@@ -35,6 +35,11 @@ enum class GizmoSpace {
     Screen,
 };
 
+enum class GizmoPivotMode {
+    SelectionCenter = 0,
+    ActiveItem,
+};
+
 enum class GizmoHandle : uint8_t {
     None = 0,
     AxisX,
@@ -103,7 +108,8 @@ bool project_world_to_screen(const sdf_engine::CameraView& cam,
 // SceneDocument <-> Engine World (Y-up) transform bridge
 GizmoFrame compute_selection_world_frame(const doc::SceneDocument& doc,
                                          const doc::SelectionState& sel,
-                                         GizmoSpace space) noexcept;
+                                         GizmoSpace space,
+                                         GizmoPivotMode pivot_mode = GizmoPivotMode::SelectionCenter) noexcept;
 
 bool apply_selection_world_translation(doc::SceneDocument& doc,
                                        const doc::SelectionState& sel,
@@ -112,12 +118,14 @@ bool apply_selection_world_translation(doc::SceneDocument& doc,
 bool apply_selection_world_rotation(doc::SceneDocument& doc,
                                     const doc::SelectionState& sel,
                                     const std::array<float, 3>& axis_world,
-                                    float angle_rad) noexcept;
+                                    float angle_rad,
+                                    const std::array<float, 3>* pivot_world_override = nullptr) noexcept;
 
 bool apply_selection_axis_scale(doc::SceneDocument& doc,
                                 const doc::SelectionState& sel,
                                 int axis_idx,
-                                float factor) noexcept;
+                                float factor,
+                                const std::array<float, 3>* pivot_world_override = nullptr) noexcept;
 
 bool world_to_op_local_point(const doc::SceneDocument& doc,
                              uint32_t obj_id,
@@ -150,6 +158,12 @@ public:
         space_ = (space_ == GizmoSpace::World) ? GizmoSpace::Local : GizmoSpace::World;
     }
 
+    void set_pivot_mode(GizmoPivotMode m) noexcept { pivot_mode_ = m; }
+    GizmoPivotMode pivot_mode() const noexcept { return pivot_mode_; }
+    void toggle_pivot_mode() noexcept {
+        pivot_mode_ = (pivot_mode_ == GizmoPivotMode::SelectionCenter) ? GizmoPivotMode::ActiveItem : GizmoPivotMode::SelectionCenter;
+    }
+
     void set_snap_enabled(bool enabled) noexcept { snap_enabled_ = enabled; }
     bool snap_enabled() const noexcept { return snap_enabled_; }
     float translate_snap_mm = 1.0f;
@@ -173,14 +187,16 @@ public:
                          const sdf_engine::CameraView& cam,
                          const StudioViewportRect& vp,
                          float mouse_x,
-                         float mouse_y) const noexcept;
+                         float mouse_y,
+                         bool suppress_uniform_center = false) const noexcept;
 
     GizmoUpdateResult update_and_draw(ImDrawList* draw_list,
                                       const sdf_engine::CameraView& cam,
                                       const StudioViewportRect& vp,
                                       bool viewport_hovered,
                                       doc::SceneDocument& doc,
-                                      const doc::SelectionState& sel);
+                                      const doc::SelectionState& sel,
+                                      bool suppress_uniform_center = false);
 
     void reset_drag() noexcept;
 
@@ -204,6 +220,7 @@ private:
 
     GizmoTool tool_ = GizmoTool::Composite;
     GizmoSpace space_ = GizmoSpace::World;
+    GizmoPivotMode pivot_mode_ = GizmoPivotMode::SelectionCenter;
     bool snap_enabled_ = false;
     float last_feedback_angle_deg_ = 0.0f;
     char drag_feedback_text_[64]{};
@@ -214,6 +231,7 @@ private:
     doc::SceneDocument drag_base_doc_{};
     doc::SelectionState drag_sel_{};
     GizmoFrame drag_start_frame_{};
+    std::array<float, 3> active_drag_delta_world_{0.0f, 0.0f, 0.0f};
     std::array<float, 3> drag_start_point_{0.0f, 0.0f, 0.0f};
     std::array<float, 3> drag_start_vec_{1.0f, 0.0f, 0.0f};
     float drag_start_axis_t_ = 0.0f;

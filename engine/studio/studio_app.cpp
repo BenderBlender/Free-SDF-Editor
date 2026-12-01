@@ -24,6 +24,7 @@
 #include <cstring>
 #include <fstream>
 #include <sstream>
+#include <unordered_map>
 
 namespace sdf_studio {
 
@@ -722,6 +723,11 @@ struct BPolyVertUI {
     float y = 0.0f;
     float z = 0.0f;
     float r = 0.0f;
+    bool smooth = false;
+    float hin_x = 0.0f;
+    float hin_y = 0.0f;
+    float hout_x = 0.0f;
+    float hout_y = 0.0f;
 };
 
 std::vector<BPolyVertUI> parse_bpoly_ui(const doc::CsgOpNode& op) {
@@ -729,7 +735,7 @@ std::vector<BPolyVertUI> parse_bpoly_ui(const doc::CsgOpNode& op) {
     auto parse_list = [](const std::string& s, std::vector<double>& dst) {
         const char* p = s.c_str();
         while (*p) {
-            while (*p && (std::isspace(static_cast<unsigned char>(*p)) || *p == ',')) ++p;
+            while (*p && (std::isspace(static_cast<unsigned char>(*p)) || *p == ',' || *p == ';')) ++p;
             if (!*p) break;
             char* endp = nullptr;
             const double v = std::strtod(p, &endp);
@@ -741,15 +747,29 @@ std::vector<BPolyVertUI> parse_bpoly_ui(const doc::CsgOpNode& op) {
     parse_list(get_op_extra(op, "v"), vs);
     std::vector<double> vrs;
     parse_list(get_op_extra(op, "v_r"), vrs);
+    std::vector<double> vsmooth;
+    parse_list(get_op_extra(op, "v_smooth"), vsmooth);
+    std::vector<double> vhandles;
+    parse_list(get_op_extra(op, "v_handles"), vhandles);
     std::vector<BPolyVertUI> out;
+    auto fill_extra = [&](BPolyVertUI& v, size_t vi) {
+        if (vi < vrs.size()) v.r = static_cast<float>(std::max(0.0, vrs[vi]));
+        if (vi < vsmooth.size()) v.smooth = (std::abs(vsmooth[vi]) > 0.5);
+        const size_t hi = vi * 4u;
+        if (hi + 3u < vhandles.size()) {
+            v.hin_x = static_cast<float>(vhandles[hi + 0u]);
+            v.hin_y = static_cast<float>(vhandles[hi + 1u]);
+            v.hout_x = static_cast<float>(vhandles[hi + 2u]);
+            v.hout_y = static_cast<float>(vhandles[hi + 3u]);
+        }
+    };
     if (vs.size() >= 6u && (vs.size() % 3u == 0u)) {
         for (size_t i = 0; i + 2u < vs.size(); i += 3u) {
             BPolyVertUI v{};
             v.x = static_cast<float>(vs[i]);
             v.y = static_cast<float>(vs[i + 1u]);
             v.z = static_cast<float>(vs[i + 2u]);
-            const size_t vi = i / 3u;
-            if (vi < vrs.size()) v.r = static_cast<float>(std::max(0.0, vrs[vi]));
+            fill_extra(v, i / 3u);
             out.push_back(v);
         }
     } else {
@@ -757,8 +777,7 @@ std::vector<BPolyVertUI> parse_bpoly_ui(const doc::CsgOpNode& op) {
             BPolyVertUI v{};
             v.x = static_cast<float>(vs[i]);
             v.y = static_cast<float>(vs[i + 1u]);
-            const size_t vi = i / 2u;
-            if (vi < vrs.size()) v.r = static_cast<float>(std::max(0.0, vrs[vi]));
+            fill_extra(v, i / 2u);
             out.push_back(v);
         }
     }
@@ -766,20 +785,42 @@ std::vector<BPolyVertUI> parse_bpoly_ui(const doc::CsgOpNode& op) {
 }
 
 void write_bpoly_ui(doc::CsgOpNode& op, const std::vector<BPolyVertUI>& verts) {
-    std::ostringstream sv, svr;
+    std::ostringstream sv, svr, svs, svh;
     sv.precision(5);
     svr.precision(4);
+    svh.precision(4);
+    bool any_smooth = false;
+    bool any_handle = false;
     for (size_t i = 0; i < verts.size(); ++i) {
         if (i > 0u) {
             sv << ' ';
             svr << ' ';
+            svs << ' ';
+            svh << ' ';
         }
         sv << verts[i].x << ' ' << verts[i].y << ' ' << verts[i].z;
         svr << verts[i].r;
+        svs << (verts[i].smooth ? 1 : 0);
+        svh << verts[i].hin_x << ' ' << verts[i].hin_y << ' ' << verts[i].hout_x << ' ' << verts[i].hout_y;
+        if (verts[i].smooth) any_smooth = true;
+        if (std::hypot(verts[i].hin_x, verts[i].hin_y) > 1e-4f ||
+            std::hypot(verts[i].hout_x, verts[i].hout_y) > 1e-4f) {
+            any_handle = true;
+        }
     }
     set_op_extra(op, "v_n", std::to_string(verts.size()));
     set_op_extra(op, "v", sv.str());
     set_op_extra(op, "v_r", svr.str());
+    auto erase_extra = [&](std::string_view key) {
+        op.extra_fields.erase(
+            std::remove_if(op.extra_fields.begin(), op.extra_fields.end(),
+                           [&](const doc::ExtraField& ef) { return ef.key == key; }),
+            op.extra_fields.end());
+    };
+    if (any_smooth || any_handle) set_op_extra(op, "v_smooth", svs.str());
+    else erase_extra("v_smooth");
+    if (any_handle) set_op_extra(op, "v_handles", svh.str());
+    else erase_extra("v_handles");
 }
 
 bool save_file_dialog(void* hwnd_ptr,
@@ -1037,19 +1078,6 @@ void StudioApp::micro_rotate_selected(int axis_idx, float deg, const std::string
 }
 
 void StudioApp::snap_selected_rotation_to_nearest_90() {
-    auto* obj = doc::find_object(doc_, sel_.object_id);
-    if (!obj) return;
-    doc::TransformTrs* tr = &obj->transform;
-    bool mark_obj = true;
-    if (sel_.shape_mode && sel_.op_id != 0) {
-        if (auto* grp = doc::find_group_by_cid(doc_, obj->cid)) {
-            if (auto* op = doc::find_op_recursive(grp->ops, sel_.op_id)) {
-                tr = &op->transform;
-                mark_obj = false;
-            }
-        }
-    }
-
     auto snap_col = [](const float* c, int exclude_idx, int& out_idx) -> std::array<float, 3> {
         int best_i = 0;
         float best_v = -1.0f;
@@ -1066,46 +1094,98 @@ void StudioApp::snap_selected_rotation_to_nearest_90() {
         res[best_i] = (c[best_i] >= 0.0f) ? 1.0f : -1.0f;
         return res;
     };
-
-    const float det =
-        tr->r[0] * (tr->r[4] * tr->r[8] - tr->r[7] * tr->r[5]) -
-        tr->r[3] * (tr->r[1] * tr->r[8] - tr->r[7] * tr->r[2]) +
-        tr->r[6] * (tr->r[1] * tr->r[5] - tr->r[4] * tr->r[2]);
-    const float handed = (det < 0.0f) ? -1.0f : 1.0f;
-
-    int i0 = 0, i1 = 1;
-    const auto c0 = snap_col(&tr->r[0], -1, i0);
-    const auto c1 = snap_col(&tr->r[3], i0, i1);
-    const std::array<float, 3> c2{
-        handed * (c0[1] * c1[2] - c0[2] * c1[1]),
-        handed * (c0[2] * c1[0] - c0[0] * c1[2]),
-        handed * (c0[0] * c1[1] - c0[1] * c1[0]),
+    auto snap_tr = [&](doc::TransformTrs& tr) {
+        const float det =
+            tr.r[0] * (tr.r[4] * tr.r[8] - tr.r[7] * tr.r[5]) -
+            tr.r[3] * (tr.r[1] * tr.r[8] - tr.r[7] * tr.r[2]) +
+            tr.r[6] * (tr.r[1] * tr.r[5] - tr.r[4] * tr.r[2]);
+        const float handed = (det < 0.0f) ? -1.0f : 1.0f;
+        int i0 = 0, i1 = 1;
+        const auto c0 = snap_col(&tr.r[0], -1, i0);
+        const auto c1 = snap_col(&tr.r[3], i0, i1);
+        const std::array<float, 3> c2{
+            handed * (c0[1] * c1[2] - c0[2] * c1[1]),
+            handed * (c0[2] * c1[0] - c0[0] * c1[2]),
+            handed * (c0[0] * c1[1] - c0[1] * c1[0]),
+        };
+        tr.r = {c0[0], c0[1], c0[2], c1[0], c1[1], c1[2], c2[0], c2[1], c2[2]};
     };
 
-    tr->r = {c0[0], c0[1], c0[2], c1[0], c1[1], c1[2], c2[0], c2[1], c2[2]};
-    if (mark_obj) obj->has_r = true;
+    const auto hierarchy = doc::resolve_object_hierarchy(doc_);
+    bool any = false;
+    if (sel_.shape_mode && sel_.op_id != 0u) {
+        auto* obj = doc::find_object(doc_, sel_.object_id);
+        const auto* rinfo = obj ? doc::find_resolved_object(hierarchy, obj->id) : nullptr;
+        auto* grp = (obj && !obj->is_folder() && rinfo && !rinfo->eff_locked) ? doc::find_group_by_cid(doc_, obj->cid) : nullptr;
+        if (!grp) return;
+        const auto op_roots = doc::filter_op_selection_roots(
+            *grp, !sel_.selected_op_ids.empty() ? sel_.selected_op_ids : std::vector<uint32_t>{sel_.op_id});
+        auto walk_snap = [&](const auto& self_fn, doc::CsgOpNode& op) -> void {
+            if (op.type == "group") {
+                for (auto& ch : op.children) self_fn(self_fn, ch);
+                return;
+            }
+            snap_tr(op.transform);
+            any = true;
+        };
+        for (uint32_t oid : op_roots) {
+            if (auto* op = doc::find_op_recursive(grp->ops, oid)) walk_snap(walk_snap, *op);
+        }
+    } else {
+        const auto obj_roots = doc::filter_object_selection_roots(
+            doc_, !sel_.selected_object_ids.empty() ? sel_.selected_object_ids : std::vector<uint32_t>{sel_.object_id});
+        for (uint32_t oid : obj_roots) {
+            auto* o = doc::find_object(doc_, oid);
+            const auto* rinfo = doc::find_resolved_object(hierarchy, oid);
+            if (!o || !rinfo || rinfo->eff_locked) continue;
+            snap_tr(o->transform);
+            o->has_r = true;
+            any = true;
+        }
+    }
+    if (!any) return;
     sync_document_to_engine("Snap Axis 90", true, false);
     last_status_ = "Snapped rotation to nearest 90 deg";
 }
 
 void StudioApp::flip_selected_axis(int axis_idx) {
     if (axis_idx < 0 || axis_idx > 2) return;
-    auto* obj = doc::find_object(doc_, sel_.object_id);
-    if (!obj) return;
-    doc::TransformTrs* tr = &obj->transform;
-    bool mark_obj = true;
-    if (sel_.shape_mode && sel_.op_id != 0) {
-        if (auto* grp = doc::find_group_by_cid(doc_, obj->cid)) {
-            if (auto* op = doc::find_op_recursive(grp->ops, sel_.op_id)) {
-                tr = &op->transform;
-                mark_obj = false;
+    const auto hierarchy = doc::resolve_object_hierarchy(doc_);
+    bool any = false;
+    auto flip_tr = [&](doc::TransformTrs& tr) {
+        for (int c = 0; c < 3; ++c) tr.r[c * 3 + axis_idx] = -tr.r[c * 3 + axis_idx];
+    };
+    if (sel_.shape_mode && sel_.op_id != 0u) {
+        auto* obj = doc::find_object(doc_, sel_.object_id);
+        const auto* rinfo = obj ? doc::find_resolved_object(hierarchy, obj->id) : nullptr;
+        auto* grp = (obj && !obj->is_folder() && rinfo && !rinfo->eff_locked) ? doc::find_group_by_cid(doc_, obj->cid) : nullptr;
+        if (!grp) return;
+        const auto op_roots = doc::filter_op_selection_roots(
+            *grp, !sel_.selected_op_ids.empty() ? sel_.selected_op_ids : std::vector<uint32_t>{sel_.op_id});
+        auto walk_flip = [&](const auto& self_fn, doc::CsgOpNode& op) -> void {
+            if (op.type == "group") {
+                for (auto& ch : op.children) self_fn(self_fn, ch);
+                return;
             }
+            flip_tr(op.transform);
+            any = true;
+        };
+        for (uint32_t oid : op_roots) {
+            if (auto* op = doc::find_op_recursive(grp->ops, oid)) walk_flip(walk_flip, *op);
+        }
+    } else {
+        const auto obj_roots = doc::filter_object_selection_roots(
+            doc_, !sel_.selected_object_ids.empty() ? sel_.selected_object_ids : std::vector<uint32_t>{sel_.object_id});
+        for (uint32_t oid : obj_roots) {
+            auto* o = doc::find_object(doc_, oid);
+            const auto* rinfo = doc::find_resolved_object(hierarchy, oid);
+            if (!o || !rinfo || rinfo->eff_locked) continue;
+            flip_tr(o->transform);
+            o->has_r = true;
+            any = true;
         }
     }
-    for (int c = 0; c < 3; ++c) {
-        tr->r[c * 3 + axis_idx] = -tr->r[c * 3 + axis_idx];
-    }
-    if (mark_obj) obj->has_r = true;
+    if (!any) return;
     const char* names[3] = {"Flip X", "Flip Y", "Flip Z"};
     sync_document_to_engine(names[axis_idx], true, false);
     last_status_ = names[axis_idx];
@@ -1351,6 +1431,11 @@ void StudioApp::new_blank_document() {
     loaded_doc_name_ = "Untitled";
     current_doc_path_.clear();
     sel_ = {};
+    collapsed_folder_ids_.clear();
+    collapsed_stack_op_ids_.clear();
+    obj_sel_anchor_id_ = 0u;
+    op_sel_anchor_id_ = 0u;
+    multi_delta_active_ = false;
     ensure_valid_selection();
     history_.reset(doc_, sel_);
     sync_document_to_engine("", false, true);
@@ -1369,6 +1454,11 @@ bool StudioApp::load_document_file(const std::filesystem::path& path, std::strin
 
     doc_ = std::move(res.doc);
     sel_ = {};
+    collapsed_folder_ids_.clear();
+    collapsed_stack_op_ids_.clear();
+    obj_sel_anchor_id_ = 0u;
+    op_sel_anchor_id_ = 0u;
+    multi_delta_active_ = false;
     ensure_valid_selection();
 
     std::string sync_err;
@@ -1668,26 +1758,155 @@ void StudioApp::apply_material_preset(size_t mtl_idx, int preset_idx) {
     last_status_ = std::string("Material #") + std::to_string(mtl_idx) + " -> " + p.label;
 }
 
+namespace {
+
+bool contains_case_insensitive_str(std::string_view hay, std::string_view needle) {
+    if (needle.empty()) return true;
+    auto lower_ch = [](unsigned char c) { return static_cast<unsigned char>(std::tolower(c)); };
+    auto it = std::search(hay.begin(), hay.end(), needle.begin(), needle.end(),
+                          [&](char a, char b) { return lower_ch(a) == lower_ch(b); });
+    return it != hay.end();
+}
+
+struct VisibleObjRow {
+    uint32_t id = 0u;
+    int depth = 0;
+    bool is_folder = false;
+    bool has_children = false;
+    bool eff_visible = true;
+    bool eff_locked = false;
+};
+
+std::vector<VisibleObjRow> build_visible_object_rows(const doc::SceneDocument& doc,
+                                                     const std::string& filter,
+                                                     const std::unordered_set<uint32_t>& collapsed_folders) {
+    const auto hierarchy = doc::resolve_object_hierarchy(doc);
+    std::unordered_map<uint32_t, std::vector<size_t>> children_of;
+    std::vector<size_t> top_roots;
+    for (size_t i = 0; i < doc.objects.size(); ++i) {
+        const uint32_t pid = doc.objects[i].parent_id;
+        if (pid != 0u && doc::find_object(doc, pid) && doc::find_object(doc, pid)->is_folder()) {
+            children_of[pid].push_back(i);
+        } else {
+            top_roots.push_back(i);
+        }
+    }
+
+    auto row_matches = [&](size_t idx) -> bool {
+        const auto& o = doc.objects[idx];
+        const std::string disp = o.name.empty() ? ("Object_" + std::to_string(idx)) : o.name;
+        return contains_case_insensitive_str(disp, filter);
+    };
+    std::unordered_set<uint32_t> subtree_has_match;
+    if (!filter.empty()) {
+        std::function<bool(size_t)> mark_match = [&](size_t idx) -> bool {
+            bool m = row_matches(idx);
+            const auto it = children_of.find(doc.objects[idx].id);
+            if (it != children_of.end()) {
+                for (size_t ci : it->second) {
+                    if (mark_match(ci)) m = true;
+                }
+            }
+            if (m) subtree_has_match.insert(doc.objects[idx].id);
+            return m;
+        };
+        for (size_t ri : top_roots) (void)mark_match(ri);
+    }
+
+    std::vector<VisibleObjRow> rows;
+    rows.reserve(doc.objects.size());
+    std::unordered_set<uint32_t> visited;
+    std::function<void(size_t, int)> walk = [&](size_t idx, int depth) {
+        const auto& o = doc.objects[idx];
+        if (!visited.insert(o.id).second) return;
+        if (!filter.empty() && !subtree_has_match.contains(o.id)) return;
+        const auto it = children_of.find(o.id);
+        const bool has_ch = (it != children_of.end() && !it->second.empty());
+        const auto* rinfo = (idx < hierarchy.size()) ? &hierarchy[idx] : nullptr;
+        rows.push_back({
+            o.id,
+            depth,
+            o.is_folder(),
+            has_ch,
+            rinfo ? rinfo->eff_visible : o.visible,
+            rinfo ? rinfo->eff_locked : o.locked,
+        });
+        if (has_ch && (!collapsed_folders.contains(o.id) || !filter.empty())) {
+            for (size_t ci : it->second) walk(ci, depth + 1);
+        }
+    };
+    for (size_t ri : top_roots) walk(ri, 0);
+    return rows;
+}
+
+std::vector<uint32_t> collect_visible_stack_op_ids(const std::vector<doc::CsgOpNode>& ops,
+                                                   const std::unordered_set<uint32_t>& collapsed_ops) {
+    std::vector<uint32_t> ids;
+    std::function<void(const std::vector<doc::CsgOpNode>&)> walk = [&](const std::vector<doc::CsgOpNode>& list) {
+        for (const auto& op : list) {
+            ids.push_back(op.id);
+            if (op.type == "group" && !collapsed_ops.contains(op.id)) {
+                walk(op.children);
+            }
+        }
+    };
+    walk(ops);
+    return ids;
+}
+
+uint32_t count_geometry_ops_in_subtree(const doc::CsgOpNode& node) noexcept {
+    if (node.type != "group") return 1u;
+    uint32_t c = 0u;
+    for (const auto& ch : node.children) c += count_geometry_ops_in_subtree(ch);
+    return c;
+}
+
+} // namespace
+
 void StudioApp::ensure_valid_selection() noexcept {
     if (doc_.objects.empty()) {
         sel_.object_id = 0;
+        sel_.selected_object_ids.clear();
         sel_.op_id = 0;
+        sel_.selected_op_ids.clear();
+        sel_.shape_mode = false;
+        sel_.curve_point_idx = -1;
         return;
     }
     const auto* obj = doc::find_object(doc_, sel_.object_id);
     if (!obj) {
-        obj = &doc_.objects[0];
-        sel_.object_id = obj->id;
+        uint32_t fallback_id = doc_.objects[0].id;
+        for (const auto& cand : doc_.objects) {
+            if (!cand.is_folder()) {
+                fallback_id = cand.id;
+                break;
+            }
+        }
+        sel_.object_id = fallback_id;
         sel_.op_id = 0;
+        sel_.selected_op_ids.clear();
     }
+    doc::normalize_selection(doc_, sel_);
+
+    obj = doc::find_object(doc_, sel_.object_id);
+    if (!obj || obj->is_folder()) {
+        sel_.op_id = 0;
+        sel_.selected_op_ids.clear();
+        sel_.shape_mode = false;
+        sel_.curve_point_idx = -1;
+        return;
+    }
+
     const auto* grp = doc::find_group_by_cid(doc_, obj->cid);
     if (!grp || grp->ops.empty()) {
         sel_.op_id = 0;
+        sel_.selected_op_ids.clear();
         sel_.curve_point_idx = -1;
         return;
     }
     if (sel_.op_id == 0 || !doc::find_op_recursive(grp->ops, sel_.op_id)) {
         sel_.op_id = grp->ops[0].id;
+        sel_.selected_op_ids = {sel_.op_id};
         sel_.mirror_x_side = false;
         sel_.mirror_copy_mask = 0u;
         sel_.curve_point_idx = -1;
@@ -1695,37 +1914,204 @@ void StudioApp::ensure_valid_selection() noexcept {
         const uint8_t m = op->has_m_flag ? static_cast<uint8_t>(op->m_flag & 7) : 0u;
         sel_.mirror_copy_mask &= m;
         sel_.mirror_x_side = (sel_.mirror_copy_mask & 1u) != 0u;
-        if (!sel_.shape_mode || !doc::is_curve_op_type(op->type) ||
+        if (!sel_.shape_mode || sel_.selected_op_ids.size() > 1u || !doc::is_curve_op_type(op->type) ||
             sel_.curve_point_idx < 0 ||
             static_cast<size_t>(sel_.curve_point_idx) >= op->curve_points.size()) {
             sel_.curve_point_idx = -1;
         }
+        if (!sel_.shape_mode || sel_.selected_op_ids.size() > 1u || op->type != "bpoly" ||
+            sel_.bpoly_vert_idx < 0) {
+            sel_.bpoly_vert_idx = -1;
+        } else {
+            const auto bverts = parse_bpoly_ui(*op);
+            if (static_cast<size_t>(sel_.bpoly_vert_idx) >= bverts.size()) {
+                sel_.bpoly_vert_idx = -1;
+            }
+        }
     }
+    doc::normalize_selection(doc_, sel_);
 }
 
 void StudioApp::select_object(uint32_t object_id, uint32_t op_id) noexcept {
     sel_.object_id = object_id;
+    sel_.selected_object_ids = (object_id != 0u) ? std::vector<uint32_t>{object_id} : std::vector<uint32_t>{};
+    obj_sel_anchor_id_ = object_id;
     sel_.op_id = op_id;
+    sel_.selected_op_ids = (op_id != 0u) ? std::vector<uint32_t>{op_id} : std::vector<uint32_t>{};
+    op_sel_anchor_id_ = op_id;
     if (op_id == 0u) {
         sel_.shape_mode = false;
     }
     sel_.mirror_x_side = false;
     sel_.mirror_copy_mask = 0u;
     sel_.curve_point_idx = -1;
+    sel_.bpoly_vert_idx = -1;
+    sel_.tube_sub_mode = doc::CurveEditSubMode::Whole;
+    sel_.loft_station_idx = -1;
+    sel_.loft_vert_idx = -1;
+    last_picked_array_index_ = 0u;
     curve_pt_snap_dragging_ = false;
+    curve_pt_free_dragging_ = false;
+    curve_pt_press_armed_ = false;
     curve_pt_drag_idx_ = -1;
+    bpoly_vert_dragging_ = false;
+    bpoly_fillet_dragging_ = false;
+    bpoly_vert_press_armed_ = false;
+    bpoly_fillet_press_armed_ = false;
+    loft_vert_dragging_ = false;
+    loft_vert_press_armed_ = false;
+    loft_press_station_ = -1;
+    loft_press_vert_ = -1;
     ensure_valid_selection();
     camera_dirty_ = true;
 }
 
+void StudioApp::select_object_multi(uint32_t object_id, bool shift, bool ctrl) noexcept {
+    if (object_id == 0u || !doc::find_object(doc_, object_id)) return;
+    if (!shift && !ctrl) {
+        select_object(object_id, 0u);
+        return;
+    }
+    sel_.shape_mode = false;
+    sel_.op_id = 0u;
+    sel_.selected_op_ids.clear();
+    sel_.curve_point_idx = -1;
+    sel_.mirror_x_side = false;
+    sel_.mirror_copy_mask = 0u;
+    last_picked_array_index_ = 0u;
+    curve_pt_snap_dragging_ = false;
+    curve_pt_drag_idx_ = -1;
+
+    if (ctrl && !shift) {
+        auto it = std::find(sel_.selected_object_ids.begin(), sel_.selected_object_ids.end(), object_id);
+        if (it != sel_.selected_object_ids.end()) {
+            if (sel_.selected_object_ids.size() > 1u) {
+                sel_.selected_object_ids.erase(it);
+                if (sel_.object_id == object_id) {
+                    sel_.object_id = sel_.selected_object_ids.back();
+                }
+            }
+        } else {
+            sel_.selected_object_ids.push_back(object_id);
+            sel_.object_id = object_id;
+        }
+        obj_sel_anchor_id_ = object_id;
+    } else if (shift) {
+        const auto rows = build_visible_object_rows(doc_, outliner_filter_, collapsed_folder_ids_);
+        const uint32_t anchor = (obj_sel_anchor_id_ != 0u) ? obj_sel_anchor_id_ : sel_.object_id;
+        int a_idx = -1, b_idx = -1;
+        for (int i = 0; i < static_cast<int>(rows.size()); ++i) {
+            if (rows[static_cast<size_t>(i)].id == anchor) a_idx = i;
+            if (rows[static_cast<size_t>(i)].id == object_id) b_idx = i;
+        }
+        if (a_idx >= 0 && b_idx >= 0) {
+            const int lo = std::min(a_idx, b_idx);
+            const int hi = std::max(a_idx, b_idx);
+            if (!ctrl) sel_.selected_object_ids.clear();
+            for (int i = lo; i <= hi; ++i) {
+                const uint32_t rid = rows[static_cast<size_t>(i)].id;
+                if (std::find(sel_.selected_object_ids.begin(), sel_.selected_object_ids.end(), rid) == sel_.selected_object_ids.end()) {
+                    sel_.selected_object_ids.push_back(rid);
+                }
+            }
+            sel_.object_id = object_id;
+            if (obj_sel_anchor_id_ == 0u) obj_sel_anchor_id_ = anchor;
+        } else {
+            sel_.selected_object_ids = {object_id};
+            sel_.object_id = object_id;
+            obj_sel_anchor_id_ = object_id;
+        }
+    }
+    ensure_valid_selection();
+    gizmo_.reset_drag();
+    camera_dirty_ = true;
+}
+
+void StudioApp::select_op_multi(uint32_t op_id, bool shift, bool ctrl) noexcept {
+    const auto* obj = doc::find_object(doc_, sel_.object_id);
+    const auto* grp = (obj && !obj->is_folder()) ? doc::find_group_by_cid(doc_, obj->cid) : nullptr;
+    if (!grp || op_id == 0u || !doc::find_op_recursive(grp->ops, op_id)) return;
+
+    sel_.shape_mode = true;
+    sel_.mirror_x_side = false;
+    sel_.mirror_copy_mask = 0u;
+    sel_.curve_point_idx = -1;
+    sel_.bpoly_vert_idx = -1;
+    sel_.tube_sub_mode = doc::CurveEditSubMode::Whole;
+    sel_.loft_station_idx = -1;
+    sel_.loft_vert_idx = -1;
+
+    if (!shift && !ctrl) {
+        sel_.op_id = op_id;
+        sel_.selected_op_ids = {op_id};
+        op_sel_anchor_id_ = op_id;
+    } else if (ctrl && !shift) {
+        auto it = std::find(sel_.selected_op_ids.begin(), sel_.selected_op_ids.end(), op_id);
+        if (it != sel_.selected_op_ids.end()) {
+            if (sel_.selected_op_ids.size() > 1u) {
+                sel_.selected_op_ids.erase(it);
+                if (sel_.op_id == op_id) sel_.op_id = sel_.selected_op_ids.back();
+            }
+        } else {
+            sel_.selected_op_ids.push_back(op_id);
+            sel_.op_id = op_id;
+        }
+        op_sel_anchor_id_ = op_id;
+    } else if (shift) {
+        const auto vis_ops = collect_visible_stack_op_ids(grp->ops, collapsed_stack_op_ids_);
+        const uint32_t anchor = (op_sel_anchor_id_ != 0u) ? op_sel_anchor_id_ : sel_.op_id;
+        int a_idx = -1, b_idx = -1;
+        for (int i = 0; i < static_cast<int>(vis_ops.size()); ++i) {
+            if (vis_ops[static_cast<size_t>(i)] == anchor) a_idx = i;
+            if (vis_ops[static_cast<size_t>(i)] == op_id) b_idx = i;
+        }
+        if (a_idx >= 0 && b_idx >= 0) {
+            const int lo = std::min(a_idx, b_idx);
+            const int hi = std::max(a_idx, b_idx);
+            if (!ctrl) sel_.selected_op_ids.clear();
+            for (int i = lo; i <= hi; ++i) {
+                const uint32_t oid = vis_ops[static_cast<size_t>(i)];
+                if (std::find(sel_.selected_op_ids.begin(), sel_.selected_op_ids.end(), oid) == sel_.selected_op_ids.end()) {
+                    sel_.selected_op_ids.push_back(oid);
+                }
+            }
+            sel_.op_id = op_id;
+            if (op_sel_anchor_id_ == 0u) op_sel_anchor_id_ = anchor;
+        } else {
+            sel_.selected_op_ids = {op_id};
+            sel_.op_id = op_id;
+            op_sel_anchor_id_ = op_id;
+        }
+    }
+    ensure_valid_selection();
+    gizmo_.reset_drag();
+}
+
 void StudioApp::set_shape_mode(bool enabled) noexcept {
     focus_scope_ = FocusScope::Viewport;
+    if (const auto* o = doc::find_object(doc_, sel_.object_id); o && o->is_folder()) {
+        enabled = false;
+    }
     if (sel_.shape_mode != enabled) {
         sel_.shape_mode = enabled;
         if (!sel_.shape_mode) {
             sel_.curve_point_idx = -1;
+            sel_.bpoly_vert_idx = -1;
+            sel_.tube_sub_mode = doc::CurveEditSubMode::Whole;
+            sel_.loft_station_idx = -1;
+            sel_.loft_vert_idx = -1;
             curve_pt_snap_dragging_ = false;
+            curve_pt_free_dragging_ = false;
+            curve_pt_press_armed_ = false;
             curve_pt_drag_idx_ = -1;
+            bpoly_vert_dragging_ = false;
+            bpoly_fillet_dragging_ = false;
+            bpoly_vert_press_armed_ = false;
+            bpoly_fillet_press_armed_ = false;
+            loft_vert_dragging_ = false;
+            loft_vert_press_armed_ = false;
+            loft_press_station_ = -1;
+            loft_press_vert_ = -1;
         }
         ensure_valid_selection();
         gizmo_.reset_drag();
@@ -1733,11 +2119,67 @@ void StudioApp::set_shape_mode(bool enabled) noexcept {
     }
 }
 
+void StudioApp::set_tube_sub_mode(doc::CurveEditSubMode mode) noexcept {
+    sel_.tube_sub_mode = mode;
+    curve_pt_snap_dragging_ = false;
+    curve_pt_free_dragging_ = false;
+    curve_pt_press_armed_ = false;
+    curve_pt_drag_idx_ = -1;
+    loft_vert_dragging_ = false;
+    loft_vert_press_armed_ = false;
+    loft_press_station_ = -1;
+    loft_press_vert_ = -1;
+    if (mode == doc::CurveEditSubMode::Whole) {
+        sel_.curve_point_idx = -1;
+        sel_.loft_station_idx = -1;
+        sel_.loft_vert_idx = -1;
+    } else if (mode == doc::CurveEditSubMode::Spine) {
+        sel_.loft_station_idx = -1;
+        sel_.loft_vert_idx = -1;
+    } else if (mode == doc::CurveEditSubMode::Sections) {
+        sel_.curve_point_idx = -1;
+        if (auto* obj = doc::find_object(doc_, sel_.object_id); obj && !obj->is_folder()) {
+            if (auto* grp = doc::find_group_by_cid(doc_, obj->cid)) {
+                if (auto* op = doc::find_op_recursive(grp->ops, sel_.op_id);
+                    op && doc::is_curve_op_type(op->type) && op->tube_struct_mode == doc::TubeStructMode::Loft) {
+                    if (op->tube_loft_stations.size() < 2u) {
+                        doc::ensure_default_loft_stations(*op);
+                        sync_document_to_engine("Init Loft Stations", true, false);
+                    }
+                    if (sel_.loft_station_idx < 0 ||
+                        static_cast<size_t>(sel_.loft_station_idx) >= op->tube_loft_stations.size()) {
+                        sel_.loft_station_idx = op->tube_loft_stations.empty() ? -1 : 0;
+                    }
+                    sel_.loft_vert_idx = -1;
+                }
+            }
+        }
+    }
+    camera_dirty_ = true;
+}
+
+void StudioApp::set_selected_loft_station(int32_t idx) noexcept {
+    if (idx < 0) {
+        sel_.loft_station_idx = -1;
+        sel_.loft_vert_idx = -1;
+        if (sel_.tube_sub_mode == doc::CurveEditSubMode::Sections) {
+            sel_.tube_sub_mode = doc::CurveEditSubMode::Whole;
+        }
+        return;
+    }
+    sel_.tube_sub_mode = doc::CurveEditSubMode::Sections;
+    sel_.curve_point_idx = -1;
+    sel_.loft_station_idx = idx;
+    sel_.loft_vert_idx = -1;
+    ensure_valid_selection();
+    camera_dirty_ = true;
+}
+
 void StudioApp::toggle_shape_mode() noexcept {
     set_shape_mode(!sel_.shape_mode);
 }
 
-const doc::PickMapping* StudioApp::pick_at_engine_pixel(uint32_t px, uint32_t py) {
+const doc::PickMapping* StudioApp::pick_at_engine_pixel(uint32_t px, uint32_t py, bool shift, bool ctrl) {
     const auto hit = host_.engine().pick(px, py);
     if (!hit.ok() || hit.value().edit == 0u) {
         return nullptr;
@@ -1754,30 +2196,49 @@ const doc::PickMapping* StudioApp::pick_at_engine_pixel(uint32_t px, uint32_t py
         return nullptr;
     }
     focus_scope_ = FocusScope::Viewport;
-    sel_.object_id = pm->object_id;
-    sel_.op_id = pm->op_id;
-    sel_.mirror_copy_mask = pm->mirror_copy_mask;
-    sel_.mirror_x_side = pm->mirror_x_copy;
     last_picked_array_index_ = pm->array_index;
     last_picked_array_from_object_ = pm->array_from_object;
-    ensure_valid_selection();
+    if (shift || ctrl) {
+        if (sel_.shape_mode && pm->object_id == sel_.object_id && pm->op_id != 0u) {
+            select_op_multi(pm->op_id, shift, ctrl);
+        } else {
+            select_object_multi(pm->object_id, shift, ctrl);
+        }
+    } else {
+        const bool target_changed = (sel_.object_id != pm->object_id) || (sel_.op_id != pm->op_id);
+        sel_.object_id = pm->object_id;
+        sel_.selected_object_ids = {pm->object_id};
+        obj_sel_anchor_id_ = pm->object_id;
+        sel_.op_id = pm->op_id;
+        sel_.selected_op_ids = (pm->op_id != 0u) ? std::vector<uint32_t>{pm->op_id} : std::vector<uint32_t>{};
+        op_sel_anchor_id_ = pm->op_id;
+        if (target_changed) {
+            sel_.curve_point_idx = -1;
+            sel_.bpoly_vert_idx = -1;
+        }
+        sel_.mirror_copy_mask = pm->mirror_copy_mask;
+        sel_.mirror_x_side = pm->mirror_x_copy;
+        ensure_valid_selection();
+    }
     if (pm->array_index > 0u) {
         last_status_ = std::string(sel_.shape_mode ? "Picked Shape Op [Array #" : "Picked Object [Array #") +
                        std::to_string(pm->array_index) + "]";
     } else {
-        last_status_ = sel_.shape_mode ? "Picked Shape Op" : "Picked Object";
+        last_status_ = (sel_.selected_object_ids.size() > 1u)
+            ? ("Selected " + std::to_string(sel_.selected_object_ids.size()) + " Objects")
+            : (sel_.shape_mode ? "Picked Shape Op" : "Picked Object");
     }
     return pm;
 }
 
-const doc::PickMapping* StudioApp::pick_at_viewport_pos(float mouse_x, float mouse_y) {
+const doc::PickMapping* StudioApp::pick_at_viewport_pos(float mouse_x, float mouse_y, bool shift, bool ctrl) {
     uint32_t px = 0, py = 0;
     const uint32_t ew = host_.engine().output_width();
     const uint32_t eh = host_.engine().output_height();
     if (!viewport_to_engine_pixel(last_vp_rect_, ew, eh, mouse_x, mouse_y, px, py)) {
         return nullptr;
     }
-    return pick_at_engine_pixel(px, py);
+    return pick_at_engine_pixel(px, py, shift, ctrl);
 }
 
 bool StudioApp::make_selected_unique() {
@@ -1800,21 +2261,161 @@ bool StudioApp::is_shape_target() const noexcept {
     return sel_.shape_mode && (sel_.op_id != 0u);
 }
 
+bool StudioApp::create_folder_from_selection(bool empty_only) {
+    if (gizmo_.is_dragging() || history_.is_dragging()) {
+        history_.commit_drag(doc_, sel_);
+        gizmo_.reset_drag();
+    }
+    uint32_t fid = 0u;
+    if (empty_only) {
+        uint32_t parent_id = 0u;
+        if (const auto* cur = doc::find_object(doc_, sel_.object_id)) {
+            parent_id = cur->is_folder() ? cur->id : cur->parent_id;
+        }
+        fid = doc::add_folder_object(doc_, "", parent_id);
+    } else {
+        const auto roots = doc::filter_object_selection_roots(
+            doc_, !sel_.selected_object_ids.empty() ? sel_.selected_object_ids : std::vector<uint32_t>{sel_.object_id});
+        fid = doc::group_objects_into_folder(doc_, roots, "", true);
+    }
+    if (fid == 0u) return false;
+    sel_.object_id = fid;
+    sel_.selected_object_ids = {fid};
+    obj_sel_anchor_id_ = fid;
+    sel_.op_id = 0u;
+    sel_.selected_op_ids.clear();
+    sel_.shape_mode = false;
+    focus_scope_ = FocusScope::Objects;
+    ensure_valid_selection();
+    if (sync_document_to_engine(empty_only ? "New Folder" : "Group into Folder", true, false)) {
+        last_status_ = empty_only ? "Created folder" : "Grouped selection into folder";
+        return true;
+    }
+    return false;
+}
+
+bool StudioApp::ungroup_selected_folder() {
+    auto* obj = doc::find_object(doc_, sel_.object_id);
+    if (!obj || !obj->is_folder()) return false;
+    std::vector<uint32_t> lifted;
+    if (!doc::ungroup_folder(doc_, obj->id, &lifted)) return false;
+    sel_.selected_object_ids = lifted;
+    sel_.object_id = lifted.empty() ? 0u : lifted.back();
+    obj_sel_anchor_id_ = sel_.object_id;
+    sel_.shape_mode = false;
+    sel_.op_id = 0u;
+    sel_.selected_op_ids.clear();
+    ensure_valid_selection();
+    if (sync_document_to_engine("Ungroup Folder", true, false)) {
+        last_status_ = "Ungrouped folder";
+        return true;
+    }
+    return false;
+}
+
+bool StudioApp::center_selected_folder_pivot() {
+    auto* obj = doc::find_object(doc_, sel_.object_id);
+    if (!obj || !obj->is_folder()) return false;
+    const auto hierarchy = doc::resolve_object_hierarchy(doc_);
+    std::array<double, 3> avg{0.0, 0.0, 0.0};
+    size_t cnt = 0u;
+    const auto sub = doc::collect_object_subtree_ids(doc_, obj->id);
+    for (uint32_t sid : sub) {
+        if (sid == obj->id) continue;
+        const auto* child = doc::find_object(doc_, sid);
+        const auto* rinfo = doc::find_resolved_object(hierarchy, sid);
+        if (!child || child->is_folder() || !rinfo) continue;
+        avg[0] += rinfo->world_trs.t[0];
+        avg[1] += rinfo->world_trs.t[1];
+        avg[2] += rinfo->world_trs.t[2];
+        ++cnt;
+    }
+    if (cnt == 0u) return false;
+    const auto* rfolder = doc::find_resolved_object(hierarchy, obj->id);
+    doc::TransformTrs next_w = rfolder ? rfolder->world_trs : obj->transform;
+    next_w.t = {
+        static_cast<float>(avg[0] / double(cnt)),
+        static_cast<float>(avg[1] / double(cnt)),
+        static_cast<float>(avg[2] / double(cnt)),
+    };
+    if (!doc::move_folder_pivot_preserving_children(doc_, obj->id, next_w)) return false;
+    if (sync_document_to_engine("Center Folder Pivot", true, false)) {
+        last_status_ = "Centered folder pivot";
+        return true;
+    }
+    return false;
+}
+
+bool StudioApp::group_selected_ops_in_stack(const std::string& mode, float blend_mm) {
+    auto* obj = doc::find_object(doc_, sel_.object_id);
+    auto* grp = (obj && !obj->is_folder()) ? doc::find_group_by_cid(doc_, obj->cid) : nullptr;
+    if (!grp) return false;
+    const auto roots = doc::filter_op_selection_roots(
+        *grp, !sel_.selected_op_ids.empty() ? sel_.selected_op_ids : std::vector<uint32_t>{sel_.op_id});
+    if (roots.empty()) return false;
+    uint32_t gid = 0u;
+    if (!doc::wrap_ops_in_csg_group(doc_, *grp, roots, "", mode, blend_mm, &gid)) {
+        last_status_ = "Cannot wrap CSG group (sibling/depth limit 8)";
+        return false;
+    }
+    sel_.op_id = gid;
+    sel_.selected_op_ids = {gid};
+    op_sel_anchor_id_ = gid;
+    sel_.shape_mode = true;
+    ensure_valid_selection();
+    if (sync_document_to_engine(mode.empty() && blend_mm <= 1e-4f ? "Group Stack Folder" : "Wrap CSG Scope", true, false)) {
+        last_status_ = (mode.empty() && blend_mm <= 1e-4f) ? "Created CSG Stack Folder" : "Wrapped CSG Scope";
+        return true;
+    }
+    return false;
+}
+
+bool StudioApp::ungroup_selected_stack_group() {
+    auto* obj = doc::find_object(doc_, sel_.object_id);
+    auto* grp = (obj && !obj->is_folder()) ? doc::find_group_by_cid(doc_, obj->cid) : nullptr;
+    if (!grp || sel_.op_id == 0u) return false;
+    std::vector<uint32_t> lifted;
+    if (!doc::ungroup_csg_group(*grp, sel_.op_id, &lifted)) return false;
+    sel_.selected_op_ids = lifted;
+    sel_.op_id = lifted.empty() ? 0u : lifted.back();
+    op_sel_anchor_id_ = sel_.op_id;
+    sel_.shape_mode = true;
+    ensure_valid_selection();
+    if (sync_document_to_engine("Ungroup CSG Stack", true, false)) {
+        last_status_ = "Ungrouped CSG group";
+        return true;
+    }
+    return false;
+}
+
 bool StudioApp::duplicate_selected_object() {
     if (gizmo_.is_dragging() || history_.is_dragging()) {
         history_.commit_drag(doc_, sel_);
         gizmo_.reset_drag();
     }
-    uint32_t new_id = 0;
-    if (!doc::duplicate_object_instance(doc_, sel_.object_id, &new_id)) {
-        return false;
+    const auto roots = doc::filter_object_selection_roots(
+        doc_, !sel_.selected_object_ids.empty() ? sel_.selected_object_ids : std::vector<uint32_t>{sel_.object_id});
+    if (roots.empty()) return false;
+    std::vector<uint32_t> created;
+    for (uint32_t rid : roots) {
+        uint32_t new_id = 0u;
+        if (doc::duplicate_object_instance(doc_, rid, &new_id)) {
+            created.push_back(new_id);
+        }
     }
-    sel_.object_id = new_id;
+    if (created.empty()) return false;
+    sel_.selected_object_ids = created;
+    sel_.object_id = created.back();
+    obj_sel_anchor_id_ = sel_.object_id;
     sel_.shape_mode = false;
+    sel_.op_id = 0u;
+    sel_.selected_op_ids.clear();
     focus_scope_ = FocusScope::Objects;
     ensure_valid_selection();
-    if (sync_document_to_engine("Duplicate Instance", true, false)) {
-        last_status_ = "Duplicated instance (shared cid)";
+    if (sync_document_to_engine(created.size() > 1u ? "Duplicate Selected" : "Duplicate Instance", true, false)) {
+        last_status_ = created.size() > 1u
+            ? ("Duplicated " + std::to_string(created.size()) + " items")
+            : "Duplicated instance (shared cid)";
         return true;
     }
     return false;
@@ -1827,17 +2428,28 @@ bool StudioApp::duplicate_selected() {
     }
     if (is_shape_target()) {
         auto* obj = doc::find_object(doc_, sel_.object_id);
-        auto* grp = obj ? doc::find_group_by_cid(doc_, obj->cid) : nullptr;
-        uint32_t new_op_id = 0u;
-        if (grp && doc::duplicate_op_in_group(doc_, *grp, sel_.op_id, &new_op_id)) {
-            if (auto* copied_op = doc::find_op_recursive(grp->ops, new_op_id)) {
-                copied_op->transform.t[0] += 4.0f;
+        auto* grp = (obj && !obj->is_folder()) ? doc::find_group_by_cid(doc_, obj->cid) : nullptr;
+        if (!grp) return false;
+        const auto roots = doc::filter_op_selection_roots(
+            *grp, !sel_.selected_op_ids.empty() ? sel_.selected_op_ids : std::vector<uint32_t>{sel_.op_id});
+        std::vector<uint32_t> created;
+        for (uint32_t oid : roots) {
+            uint32_t new_op_id = 0u;
+            if (doc::duplicate_op_in_group(doc_, *grp, oid, &new_op_id)) {
+                if (auto* copied_op = doc::find_op_recursive(grp->ops, new_op_id)) {
+                    copied_op->transform.t[0] += 4.0f;
+                }
+                created.push_back(new_op_id);
             }
-            sel_.op_id = new_op_id;
+        }
+        if (!created.empty()) {
+            sel_.selected_op_ids = created;
+            sel_.op_id = created.back();
+            op_sel_anchor_id_ = sel_.op_id;
             sel_.shape_mode = true;
             ensure_valid_selection();
             if (sync_document_to_engine("Duplicate CSG Op", true, false)) {
-                last_status_ = "Duplicated CSG op";
+                last_status_ = created.size() > 1u ? ("Duplicated " + std::to_string(created.size()) + " ops") : "Duplicated CSG op";
                 return true;
             }
         }
@@ -1848,14 +2460,21 @@ bool StudioApp::duplicate_selected() {
 
 bool StudioApp::copy_selected() {
     if (is_shape_target()) {
-        if (clipboard_.copy_op(doc_, sel_.object_id, sel_.op_id, false)) {
-            last_status_ = "Copied CSG op to clipboard";
+        const auto* obj = doc::find_object(doc_, sel_.object_id);
+        const auto* grp = (obj && !obj->is_folder()) ? doc::find_group_by_cid(doc_, obj->cid) : nullptr;
+        if (!grp) return false;
+        const auto roots = doc::filter_op_selection_roots(
+            *grp, !sel_.selected_op_ids.empty() ? sel_.selected_op_ids : std::vector<uint32_t>{sel_.op_id});
+        if (clipboard_.copy_ops(doc_, sel_.object_id, roots, false)) {
+            last_status_ = roots.size() > 1u ? ("Copied " + std::to_string(roots.size()) + " CSG ops") : "Copied CSG op to clipboard";
             return true;
         }
         return false;
     }
-    if (clipboard_.copy_object(doc_, sel_.object_id, false)) {
-        last_status_ = "Copied Object to clipboard";
+    const auto roots = doc::filter_object_selection_roots(
+        doc_, !sel_.selected_object_ids.empty() ? sel_.selected_object_ids : std::vector<uint32_t>{sel_.object_id});
+    if (clipboard_.copy_objects(doc_, roots, false)) {
+        last_status_ = roots.size() > 1u ? ("Copied " + std::to_string(roots.size()) + " objects") : "Copied Object to clipboard";
         return true;
     }
     return false;
@@ -1868,18 +2487,28 @@ bool StudioApp::cut_selected() {
     }
     if (is_shape_target()) {
         auto* obj = doc::find_object(doc_, sel_.object_id);
-        auto* grp = obj ? doc::find_group_by_cid(doc_, obj->cid) : nullptr;
+        auto* grp = (obj && !obj->is_folder()) ? doc::find_group_by_cid(doc_, obj->cid) : nullptr;
         if (!grp) return false;
-        if (grp->ops.size() <= 1u) {
-            clipboard_.copy_op(doc_, sel_.object_id, sel_.op_id, false);
-            last_status_ = "Cannot cut last CSG op (copied instead)";
+        const auto roots = doc::filter_op_selection_roots(
+            *grp, !sel_.selected_op_ids.empty() ? sel_.selected_op_ids : std::vector<uint32_t>{sel_.op_id});
+        uint32_t remove_geom = 0u;
+        for (uint32_t oid : roots) {
+            if (const auto* op = doc::find_op_recursive(grp->ops, oid)) remove_geom += count_geometry_ops_in_subtree(*op);
+        }
+        const uint32_t total_geom = doc::count_geometry_ops_in_group(*grp);
+        if (total_geom <= remove_geom) {
+            clipboard_.copy_ops(doc_, sel_.object_id, roots, false);
+            last_status_ = "Cannot cut all CSG ops in group (copied instead)";
             return false;
         }
-        if (!clipboard_.copy_op(doc_, sel_.object_id, sel_.op_id, true)) {
-            return false;
+        if (!clipboard_.copy_ops(doc_, sel_.object_id, roots, true)) return false;
+        bool any = false;
+        for (uint32_t oid : roots) {
+            if (doc::delete_op_in_group(*grp, oid)) any = true;
         }
-        if (doc::delete_op_in_group(*grp, sel_.op_id)) {
+        if (any) {
             sel_.op_id = 0;
+            sel_.selected_op_ids.clear();
             ensure_valid_selection();
             if (sync_document_to_engine("Cut CSG Op", true, false)) {
                 last_status_ = "Cut CSG op to clipboard";
@@ -1889,17 +2518,29 @@ bool StudioApp::cut_selected() {
         return false;
     }
 
-    if (doc_.objects.size() <= 1u) {
-        clipboard_.copy_object(doc_, sel_.object_id, false);
+    const auto roots = doc::filter_object_selection_roots(
+        doc_, !sel_.selected_object_ids.empty() ? sel_.selected_object_ids : std::vector<uint32_t>{sel_.object_id});
+    uint32_t remove_non_folders = 0u;
+    for (uint32_t rid : roots) {
+        for (uint32_t sid : doc::collect_object_subtree_ids(doc_, rid)) {
+            if (const auto* so = doc::find_object(doc_, sid); so && !so->is_folder()) ++remove_non_folders;
+        }
+    }
+    if (doc::count_non_folder_objects(doc_) <= remove_non_folders) {
+        clipboard_.copy_objects(doc_, roots, false);
         last_status_ = "Cannot cut last scene object (copied instead)";
         return false;
     }
-    if (!clipboard_.copy_object(doc_, sel_.object_id, true)) {
-        return false;
+    if (!clipboard_.copy_objects(doc_, roots, true)) return false;
+    bool any = false;
+    for (uint32_t rid : roots) {
+        if (doc::delete_object(doc_, rid)) any = true;
     }
-    if (doc::delete_object(doc_, sel_.object_id)) {
+    if (any) {
         sel_.object_id = 0;
+        sel_.selected_object_ids.clear();
         sel_.op_id = 0;
+        sel_.selected_op_ids.clear();
         sel_.shape_mode = false;
         ensure_valid_selection();
         if (sync_document_to_engine("Cut Object", true, false)) {
@@ -1942,31 +2583,60 @@ bool StudioApp::delete_selected() {
         gizmo_.reset_drag();
     }
     if (is_shape_target()) {
-        if (auto* obj = doc::find_object(doc_, sel_.object_id)) {
+        if (auto* obj = doc::find_object(doc_, sel_.object_id); obj && !obj->is_folder()) {
             if (auto* grp = doc::find_group_by_cid(doc_, obj->cid)) {
-                if (grp->ops.size() <= 1u) {
-                    last_status_ = "Cannot delete the last CSG op in group";
+                const auto roots = doc::filter_op_selection_roots(
+                    *grp, !sel_.selected_op_ids.empty() ? sel_.selected_op_ids : std::vector<uint32_t>{sel_.op_id});
+                uint32_t remove_geom = 0u;
+                for (uint32_t oid : roots) {
+                    if (const auto* op = doc::find_op_recursive(grp->ops, oid)) {
+                        remove_geom += count_geometry_ops_in_subtree(*op);
+                    }
+                }
+                const uint32_t total_geom = doc::count_geometry_ops_in_group(*grp);
+                if (total_geom <= remove_geom) {
+                    last_status_ = "Cannot delete all CSG ops in group";
                     return false;
                 }
-                if (doc::delete_op_in_group(*grp, sel_.op_id)) {
+                bool any = false;
+                for (uint32_t oid : roots) {
+                    if (doc::delete_op_in_group(*grp, oid)) any = true;
+                }
+                if (any) {
                     sel_.op_id = 0;
+                    sel_.selected_op_ids.clear();
                     ensure_valid_selection();
-                    return sync_document_to_engine("Delete CSG Op", true, false);
+                    return sync_document_to_engine(roots.size() > 1u ? "Delete CSG Ops" : "Delete CSG Op", true, false);
                 }
             }
         }
         return false;
     }
-    if (doc_.objects.size() <= 1u) {
+    const auto roots = doc::filter_object_selection_roots(
+        doc_, !sel_.selected_object_ids.empty() ? sel_.selected_object_ids : std::vector<uint32_t>{sel_.object_id});
+    if (roots.empty()) return false;
+    uint32_t remove_non_folders = 0u;
+    for (uint32_t rid : roots) {
+        for (uint32_t sid : doc::collect_object_subtree_ids(doc_, rid)) {
+            if (const auto* so = doc::find_object(doc_, sid); so && !so->is_folder()) ++remove_non_folders;
+        }
+    }
+    if (doc::count_non_folder_objects(doc_) <= remove_non_folders) {
         last_status_ = "Cannot delete last scene object";
         return false;
     }
-    if (doc::delete_object(doc_, sel_.object_id)) {
+    bool any = false;
+    for (uint32_t rid : roots) {
+        if (doc::delete_object(doc_, rid)) any = true;
+    }
+    if (any) {
         sel_.object_id = 0;
+        sel_.selected_object_ids.clear();
         sel_.op_id = 0;
+        sel_.selected_op_ids.clear();
         sel_.shape_mode = false;
         ensure_valid_selection();
-        return sync_document_to_engine("Delete Object", true, false);
+        return sync_document_to_engine(roots.size() > 1u ? "Delete Selected" : "Delete Object", true, false);
     }
     return false;
 }
@@ -1981,7 +2651,11 @@ bool StudioApp::bake_selected_array(bool unique_groups) {
         auto* grp = obj ? doc::find_group_by_cid(doc_, obj->cid) : nullptr;
         std::vector<uint32_t> new_ids;
         if (grp && doc::bake_op_array(doc_, *grp, sel_.object_id, sel_.op_id, &new_ids)) {
-            if (!new_ids.empty()) sel_.op_id = new_ids.back();
+            if (!new_ids.empty()) {
+                sel_.op_id = new_ids.back();
+                sel_.selected_op_ids = new_ids;
+                op_sel_anchor_id_ = sel_.op_id;
+            }
             ensure_valid_selection();
             if (sync_document_to_engine("Bake Op Array", true, false)) {
                 last_status_ = "Baked CSG op array (" + std::to_string(new_ids.size()) + " nodes)";
@@ -1992,6 +2666,11 @@ bool StudioApp::bake_selected_array(bool unique_groups) {
     }
     std::vector<uint32_t> new_ids;
     if (doc::bake_object_array(doc_, sel_.object_id, unique_groups, &new_ids)) {
+        if (!new_ids.empty()) {
+            sel_.object_id = new_ids.back();
+            sel_.selected_object_ids = new_ids;
+            obj_sel_anchor_id_ = sel_.object_id;
+        }
         ensure_valid_selection();
         if (sync_document_to_engine(unique_groups ? "Bake Array (Unique)" : "Bake Array (Instances)", true, false)) {
             last_status_ = "Baked Object array (" + std::to_string(new_ids.size()) + " objects)";
@@ -2015,13 +2694,18 @@ bool StudioApp::cut_tunnel_along_view(float radius_mm) {
         p_world = {hit.value().point.x, hit.value().point.y, hit.value().point.z};
     }
 
+    const auto hierarchy = doc::resolve_object_hierarchy(doc_);
     doc::ObjectNode* obj = doc::find_object(doc_, target_obj_id);
-    if (!obj || obj->locked) {
+    const auto* rinfo = obj ? doc::find_resolved_object(hierarchy, obj->id) : nullptr;
+    if (!obj || obj->is_folder() || !rinfo || rinfo->eff_locked) {
         obj = doc::find_object(doc_, sel_.object_id);
+        rinfo = obj ? doc::find_resolved_object(hierarchy, obj->id) : nullptr;
     }
-    if (!obj || obj->locked) return false;
+    if (!obj || obj->is_folder() || !rinfo || rinfo->eff_locked) return false;
     auto* grp = doc::find_group_by_cid(doc_, obj->cid);
     if (!grp) return false;
+
+    const doc::TransformTrs obj_wtr = rinfo->world_trs;
 
     auto norm3d = [](std::array<double, 3> v, std::array<double, 3> fb) {
         const double l = std::sqrt(v[0] * v[0] + v[1] * v[1] + v[2] * v[2]);
@@ -2050,8 +2734,8 @@ bool StudioApp::cut_tunnel_along_view(float radius_mm) {
     const auto p_doc = to_doc_pt(p_world);
     const std::array<std::array<double, 3>, 3> R_doc{{to_doc_pt(right_w), to_doc_pt(up_w), to_doc_pt(fwd_w)}};
 
-    // Invert obj->transform.r (handles both det=+1 and det=-1).
-    const auto& or_ = obj->transform.r;
+    // Invert composed world transform of ObjectNode (handles both det=+1 and det=-1).
+    const auto& or_ = obj_wtr.r;
     const double r00 = or_[0], r10 = or_[1], r20 = or_[2];
     const double r01 = or_[3], r11 = or_[4], r21 = or_[5];
     const double r02 = or_[6], r12 = or_[7], r22 = or_[8];
@@ -2067,12 +2751,12 @@ bool StudioApp::cut_tunnel_along_view(float radius_mm) {
         {c02 * inv_det, (r01 * r20 - r00 * r21) * inv_det, (r00 * r11 - r01 * r10) * inv_det},
     };
 
-    const double dx = p_doc[0] - double(obj->transform.t[0]);
-    const double dy = p_doc[1] - double(obj->transform.t[1]);
-    const double dz = p_doc[2] - double(obj->transform.t[2]);
-    const double sx = obj->has_s ? std::max(0.05, double(obj->transform.s[0])) : 1.0;
-    const double sy = obj->has_s ? std::max(0.05, double(obj->transform.s[1])) : 1.0;
-    const double sz = obj->has_s ? std::max(0.05, double(obj->transform.s[2])) : 1.0;
+    const double dx = p_doc[0] - double(obj_wtr.t[0]);
+    const double dy = p_doc[1] - double(obj_wtr.t[1]);
+    const double dz = p_doc[2] - double(obj_wtr.t[2]);
+    const double sx = std::max(0.05, double(obj_wtr.s[0]));
+    const double sy = std::max(0.05, double(obj_wtr.s[1]));
+    const double sz = std::max(0.05, double(obj_wtr.s[2]));
 
     const float dx_m = scene_focus_max_[0] - scene_focus_min_[0];
     const float dy_m = scene_focus_max_[1] - scene_focus_min_[1];
@@ -2103,47 +2787,16 @@ bool StudioApp::cut_tunnel_along_view(float radius_mm) {
     };
 
     sel_.object_id = obj->id;
+    sel_.selected_object_ids = {obj->id};
+    obj_sel_anchor_id_ = obj->id;
     sel_.op_id = new_id;
+    sel_.selected_op_ids = {new_id};
+    op_sel_anchor_id_ = new_id;
     sel_.shape_mode = true;
     sel_.mirror_x_side = false;
     sel_.mirror_copy_mask = 0u;
     gizmo_.reset_drag();
     return sync_document_to_engine("View Tunnel Cut", true, false);
-}
-
-bool StudioApp::drop_selected_to_floor() {
-    auto* obj = doc::find_object(doc_, sel_.object_id);
-    if (!obj) return false;
-
-    doc::SceneDocument iso;
-    iso.z_up_coords = doc_.z_up_coords;
-    iso.has_palette = doc_.has_palette;
-    iso.palette = doc_.palette;
-    iso.groups = doc_.groups;
-    iso.has_rig = doc_.has_rig;
-    iso.rig = doc_.rig;
-    auto obj_copy = *obj;
-    obj_copy.visible = true;
-    iso.objects.push_back(std::move(obj_copy));
-
-    const auto compiled_iso = doc::compile_document(iso);
-    if (!compiled_iso.has_bounds) {
-        last_status_ = "Drop to Floor: object has empty bounds";
-        return false;
-    }
-
-    const float min_y_world = compiled_iso.bounds_min[1];
-    doc::SelectionState obj_sel = sel_;
-    obj_sel.shape_mode = false;
-    obj_sel.op_id = 0u;
-    if (!apply_selection_world_translation(doc_, obj_sel, {0.0f, -min_y_world, 0.0f})) {
-        return false;
-    }
-    if (sync_document_to_engine("Drop to Floor", true, false)) {
-        last_status_ = "Dropped object to floor (Y=0)";
-        return true;
-    }
-    return false;
 }
 
 namespace {
@@ -2155,39 +2808,130 @@ bool compute_isolated_bounds(const doc::SceneDocument& doc,
                              std::array<float, 3>& out_max) {
     const auto* obj = doc::find_object(doc, obj_id);
     if (!obj) return false;
+    const auto hierarchy = doc::resolve_object_hierarchy(doc);
+
     doc::SceneDocument iso;
     iso.z_up_coords = doc.z_up_coords;
     iso.has_palette = doc.has_palette;
     iso.palette = doc.palette;
     iso.has_rig = doc.has_rig;
     iso.rig = doc.rig;
-    auto obj_copy = *obj;
-    obj_copy.visible = true;
-    if (single_op_only && op_id != 0u) {
-        if (const auto* grp = doc::find_group_by_cid(doc, obj->cid)) {
-            if (const auto* found = doc::find_op_recursive(grp->ops, op_id)) {
-                doc::GroupDef g_iso = *grp;
-                g_iso.ops.clear();
-                doc::CsgOpNode op_copy = *found;
-                if (op_copy.mode == "sub" || op_copy.mode == "intersect" || op_copy.mode == "inset") {
-                    op_copy.mode.clear();
-                }
-                g_iso.ops.push_back(std::move(op_copy));
-                iso.groups.push_back(std::move(g_iso));
-            }
-        }
-    } else {
+
+    if (obj->is_folder()) {
         iso.groups = doc.groups;
+        const auto sub = doc::collect_object_subtree_ids(doc, obj->id);
+        for (uint32_t sid : sub) {
+            if (sid == obj->id) continue;
+            const auto* child = doc::find_object(doc, sid);
+            const auto* rinfo = doc::find_resolved_object(hierarchy, sid);
+            if (!child || child->is_folder() || !rinfo) continue;
+            auto copy = *child;
+            copy.parent_id = 0u;
+            copy.transform = rinfo->world_trs;
+            copy.has_t = copy.has_r = copy.has_s = true;
+            copy.visible = rinfo->eff_visible;
+            iso.objects.push_back(std::move(copy));
+        }
+        if (!iso.objects.empty()) {
+            bool any_vis = false;
+            for (const auto& o : iso.objects) if (o.visible) { any_vis = true; break; }
+            if (!any_vis) for (auto& o : iso.objects) o.visible = true;
+        }
+        if (iso.objects.empty()) return false;
+    } else {
+        const auto* rinfo = doc::find_resolved_object(hierarchy, obj->id);
+        auto obj_copy = *obj;
+        obj_copy.parent_id = 0u;
+        if (rinfo) obj_copy.transform = rinfo->world_trs;
+        obj_copy.has_t = obj_copy.has_r = obj_copy.has_s = true;
+        obj_copy.visible = true;
+        if (single_op_only && op_id != 0u) {
+            if (const auto* grp = doc::find_group_by_cid(doc, obj->cid)) {
+                if (const auto* found = doc::find_op_recursive(grp->ops, op_id)) {
+                    doc::GroupDef g_iso = *grp;
+                    g_iso.ops.clear();
+                    doc::CsgOpNode op_copy = *found;
+                    if (op_copy.mode == "sub" || op_copy.mode == "intersect" || op_copy.mode == "inset") {
+                        op_copy.mode.clear();
+                    }
+                    g_iso.ops.push_back(std::move(op_copy));
+                    iso.groups.push_back(std::move(g_iso));
+                }
+            }
+        } else {
+            iso.groups = doc.groups;
+        }
+        if (iso.groups.empty()) iso.groups = doc.groups;
+        iso.objects.push_back(std::move(obj_copy));
     }
-    if (iso.groups.empty()) iso.groups = doc.groups;
-    iso.objects.push_back(std::move(obj_copy));
     const auto comp = doc::compile_document(iso);
     if (!comp.has_bounds) return false;
     out_min = comp.bounds_min;
     out_max = comp.bounds_max;
     return true;
 }
+
+bool compute_selection_world_bounds(const doc::SceneDocument& doc,
+                                    const doc::SelectionState& sel,
+                                    std::array<float, 3>& out_min,
+                                    std::array<float, 3>& out_max) {
+    bool has = false;
+    auto accum = [&](const std::array<float, 3>& mn, const std::array<float, 3>& mx) {
+        if (!has) {
+            out_min = mn;
+            out_max = mx;
+            has = true;
+        } else {
+            for (int k = 0; k < 3; ++k) {
+                out_min[k] = std::min(out_min[k], mn[k]);
+                out_max[k] = std::max(out_max[k], mx[k]);
+            }
+        }
+    };
+    const auto* primary = doc::find_object(doc, sel.object_id);
+    if (sel.shape_mode && primary && !primary->is_folder() &&
+        (sel.op_id != 0u || !sel.selected_op_ids.empty())) {
+        const auto* grp = doc::find_group_by_cid(doc, primary->cid);
+        if (!grp) return false;
+        const auto roots = doc::filter_op_selection_roots(
+            *grp, !sel.selected_op_ids.empty() ? sel.selected_op_ids : std::vector<uint32_t>{sel.op_id});
+        for (uint32_t oid : roots) {
+            std::array<float, 3> mn{}, mx{};
+            if (compute_isolated_bounds(doc, primary->id, oid, true, mn, mx)) accum(mn, mx);
+        }
+        return has;
+    }
+    const auto roots = doc::filter_object_selection_roots(
+        doc, !sel.selected_object_ids.empty() ? sel.selected_object_ids : std::vector<uint32_t>{sel.object_id});
+    for (uint32_t rid : roots) {
+        std::array<float, 3> mn{}, mx{};
+        if (compute_isolated_bounds(doc, rid, 0u, false, mn, mx)) accum(mn, mx);
+    }
+    return has;
+}
 } // namespace
+
+bool StudioApp::drop_selected_to_floor() {
+    doc::SelectionState obj_sel = sel_;
+    obj_sel.shape_mode = false;
+    obj_sel.op_id = 0u;
+    obj_sel.selected_op_ids.clear();
+
+    std::array<float, 3> bmin{}, bmax{};
+    if (!compute_selection_world_bounds(doc_, obj_sel, bmin, bmax)) {
+        last_status_ = "Drop to Floor: selection has empty bounds";
+        return false;
+    }
+
+    if (!apply_selection_world_translation(doc_, obj_sel, {0.0f, -bmin[1], 0.0f})) {
+        return false;
+    }
+    if (sync_document_to_engine("Drop to Floor", true, false)) {
+        last_status_ = "Dropped selection to floor (Y=0)";
+        return true;
+    }
+    return false;
+}
 
 bool StudioApp::place_primitive_at_surface_pixel(const std::string& prim,
                                                  const std::string& mode,
@@ -2257,11 +3001,19 @@ bool StudioApp::place_primitive_at_surface_pixel(const std::string& prim,
     }
     const bool is_sub = (new_op->mode == "sub" || new_op->mode == "inset");
     sel_.object_id = target_obj_id;
+    sel_.selected_object_ids = {target_obj_id};
+    obj_sel_anchor_id_ = target_obj_id;
     sel_.op_id = target_op_id;
+    sel_.selected_op_ids = {target_op_id};
+    op_sel_anchor_id_ = target_op_id;
     sel_.shape_mode = true;
     sel_.mirror_x_side = false;
     sel_.mirror_copy_mask = 0u;
-    sel_.curve_point_idx = doc::is_curve_op_type(prim) ? 0 : -1;
+    sel_.curve_point_idx = -1;
+    sel_.bpoly_vert_idx = -1;
+    sel_.tube_sub_mode = doc::CurveEditSubMode::Whole;
+    sel_.loft_station_idx = -1;
+    sel_.loft_vert_idx = -1;
 
     const GizmoFrame frame0 = compute_selection_world_frame(doc_, sel_, GizmoSpace::Local);
     if (frame0.valid) {
@@ -2345,10 +3097,9 @@ bool StudioApp::place_primitive_at_viewport_pos(const std::string& prim,
 }
 
 bool StudioApp::align_selected(int axis, int align_mode) {
-    if (axis < 0 || axis > 2 || sel_.object_id == 0u) return false;
+    if (axis < 0 || axis > 2 || (sel_.object_id == 0u && sel_.selected_object_ids.empty())) return false;
     std::array<float, 3> bmin{}, bmax{};
-    const bool single_op = sel_.shape_mode && (sel_.op_id != 0u);
-    if (!compute_isolated_bounds(doc_, sel_.object_id, sel_.op_id, single_op, bmin, bmax)) {
+    if (!compute_selection_world_bounds(doc_, sel_, bmin, bmax)) {
         return false;
     }
     float target_center = 0.0f;
@@ -2374,14 +3125,26 @@ bool StudioApp::align_selected(int axis, int align_mode) {
 }
 
 bool StudioApp::snap_object_to_floor_or_target() {
-    auto* obj = doc::find_object(doc_, sel_.object_id);
-    if (!obj) return false;
+    doc::SelectionState obj_sel = sel_;
+    obj_sel.shape_mode = false;
+    obj_sel.op_id = 0u;
+    obj_sel.selected_op_ids.clear();
     std::array<float, 3> smin{}, smax{};
-    if (!compute_isolated_bounds(doc_, obj->id, 0u, false, smin, smax)) return false;
+    if (!compute_selection_world_bounds(doc_, obj_sel, smin, smax)) return false;
 
+    const auto roots = doc::filter_object_selection_roots(
+        doc_, !obj_sel.selected_object_ids.empty() ? obj_sel.selected_object_ids : std::vector<uint32_t>{obj_sel.object_id});
+    std::unordered_set<uint32_t> self_ids;
+    for (uint32_t rid : roots) {
+        for (uint32_t sid : doc::collect_object_subtree_ids(doc_, rid)) self_ids.insert(sid);
+    }
+
+    const auto hierarchy = doc::resolve_object_hierarchy(doc_);
     float support_y = 0.0f;
-    for (const auto& other : doc_.objects) {
-        if (!other.visible || other.id == obj->id) continue;
+    for (size_t i = 0; i < doc_.objects.size(); ++i) {
+        const auto& other = doc_.objects[i];
+        if (other.is_folder() || self_ids.contains(other.id)) continue;
+        if (i < hierarchy.size() && !hierarchy[i].eff_visible) continue;
         std::array<float, 3> omin{}, omax{};
         if (!compute_isolated_bounds(doc_, other.id, 0u, false, omin, omax)) continue;
         const bool xz_overlap = (omax[0] >= smin[0] - 0.5f && omin[0] <= smax[0] + 0.5f &&
@@ -2390,14 +3153,11 @@ bool StudioApp::snap_object_to_floor_or_target() {
             support_y = omax[1];
         }
     }
-    doc::SelectionState obj_sel = sel_;
-    obj_sel.shape_mode = false;
-    obj_sel.op_id = 0u;
     if (!apply_selection_world_translation(doc_, obj_sel, {0.0f, support_y - smin[1], 0.0f})) {
         return false;
     }
     if (sync_document_to_engine("Snap Object", true, false)) {
-        last_status_ = "Snapped object onto support/floor";
+        last_status_ = "Snapped selection onto support/floor";
         return true;
     }
     return false;
@@ -2875,8 +3635,18 @@ bool StudioApp::snap_selected_to_surface_at_pixel(uint32_t px, uint32_t py, bool
     std::vector<sdf_engine::EditID> excluded;
     excluded.reserve(compiled_doc_.pick_map.size());
     const bool filter_single_op = sel_.shape_mode && (sel_.op_id != 0u);
+    std::unordered_set<uint32_t> excl_obj_ids;
+    if (filter_single_op) {
+        excl_obj_ids.insert(sel_.object_id);
+    } else {
+        const auto roots = doc::filter_object_selection_roots(
+            doc_, !sel_.selected_object_ids.empty() ? sel_.selected_object_ids : std::vector<uint32_t>{sel_.object_id});
+        for (uint32_t rid : roots) {
+            for (uint32_t sid : doc::collect_object_subtree_ids(doc_, rid)) excl_obj_ids.insert(sid);
+        }
+    }
     for (const auto& pm : compiled_doc_.pick_map) {
-        if (pm.object_id != sel_.object_id) continue;
+        if (!excl_obj_ids.contains(pm.object_id)) continue;
         if (!filter_single_op || pm.op_id == sel_.op_id) {
             excluded.push_back(pm.gpu_edit_id);
         }
@@ -3054,7 +3824,7 @@ void StudioApp::set_workspace(StudioWorkspace ws) noexcept {
     } else if (ws == StudioWorkspace::Rig) {
         pen_machine_.config().enabled = false;
         if (debug_view_ == sdf_engine::DebugView::PathRender) set_debug_view(last_model_view_);
-        set_left_tab(LeftPanelTab::Create);
+        set_left_tab(LeftPanelTab::Rig);
         right_model_tab_ = RightModelTab::Transform;
         last_status_ = "Workspace: Creature & Rig (F3)";
     } else {
@@ -3242,6 +4012,16 @@ void StudioApp::handle_global_shortcuts(bool viewport_hovered) {
         duplicate_selected();
         return;
     }
+    if (pure_ctrl && ImGui::IsKeyPressed(ImGuiKey_G, false)) {
+        if (io.KeyShift) {
+            if (is_shape_target()) ungroup_selected_stack_group();
+            else ungroup_selected_folder();
+        } else {
+            if (is_shape_target()) group_selected_ops_in_stack("", 0.0f);
+            else create_folder_from_selection(false);
+        }
+        return;
+    }
     if (pure_ctrl && ImGui::IsKeyPressed(ImGuiKey_S, false)) {
         if (!current_doc_path_.empty()) {
             const bool is_sdf = (current_doc_path_.extension() != ".mcsg");
@@ -3371,7 +4151,7 @@ void StudioApp::handle_global_shortcuts(bool viewport_hovered) {
         }
 
         // Directional nudge along document Z-up axes
-        if (sel_.object_id != 0) {
+        if (sel_.object_id != 0 || !sel_.selected_object_ids.empty()) {
             const float step = io.KeyShift ? 0.25f : 1.0f;
             std::array<float, 3> d_doc{0.0f, 0.0f, 0.0f};
             if (ImGui::IsKeyPressed(ImGuiKey_LeftArrow, true)) d_doc[0] -= step;
@@ -3412,6 +4192,34 @@ void StudioApp::handle_global_shortcuts(bool viewport_hovered) {
         }
         if (ruler_active_ && ImGui::IsKeyPressed(ImGuiKey_Escape, false)) {
             set_ruler_active(false);
+        } else if (sel_.shape_mode && !gizmo_.is_dragging() &&
+                   (sel_.curve_point_idx >= 0 || sel_.bpoly_vert_idx >= 0 ||
+                    sel_.loft_station_idx >= 0 || sel_.loft_vert_idx >= 0 ||
+                    sel_.tube_sub_mode != doc::CurveEditSubMode::Whole) &&
+                   ImGui::IsKeyPressed(ImGuiKey_Escape, false)) {
+            if (sel_.loft_vert_idx >= 0) {
+                sel_.loft_vert_idx = -1;
+                loft_vert_dragging_ = false;
+                loft_vert_press_armed_ = false;
+                last_status_ = "Station Ring selected";
+            } else {
+                sel_.curve_point_idx = -1;
+                sel_.bpoly_vert_idx = -1;
+                sel_.loft_station_idx = -1;
+                sel_.loft_vert_idx = -1;
+                sel_.tube_sub_mode = doc::CurveEditSubMode::Whole;
+                curve_pt_free_dragging_ = false;
+                curve_pt_press_armed_ = false;
+                curve_pt_snap_dragging_ = false;
+                bpoly_vert_dragging_ = false;
+                bpoly_fillet_dragging_ = false;
+                bpoly_vert_press_armed_ = false;
+                bpoly_fillet_press_armed_ = false;
+                loft_vert_dragging_ = false;
+                loft_vert_press_armed_ = false;
+                last_status_ = "Returned to Whole Op gizmo";
+            }
+            return;
         }
     }
 
@@ -3446,18 +4254,60 @@ void StudioApp::handle_global_shortcuts(bool viewport_hovered) {
         const bool del_pressed = ImGui::IsKeyPressed(ImGuiKey_Delete, false);
         const bool bs_pressed = ImGui::IsKeyPressed(ImGuiKey_Backspace, false);
         if ((del_pressed || bs_pressed) &&
-            sel_.shape_mode && sel_.object_id != 0u && sel_.op_id != 0u && sel_.curve_point_idx >= 0) {
+            sel_.shape_mode && sel_.object_id != 0u && sel_.op_id != 0u &&
+            (sel_.curve_point_idx >= 0 || sel_.bpoly_vert_idx >= 0 || sel_.loft_station_idx >= 0)) {
             if (auto* obj = doc::find_object(doc_, sel_.object_id)) {
                 if (auto* grp = doc::find_group_by_cid(doc_, obj->cid)) {
                     if (auto* op = doc::find_op_recursive(grp->ops, sel_.op_id)) {
-                        if (doc::is_curve_op_type(op->type) &&
-                            op->curve_points.size() > 2u &&
-                            static_cast<size_t>(sel_.curve_point_idx) < op->curve_points.size()) {
-                            op->curve_points.erase(op->curve_points.begin() + sel_.curve_point_idx);
-                            sel_.curve_point_idx = std::min(
-                                sel_.curve_point_idx,
-                                static_cast<int32_t>(op->curve_points.size()) - 1);
-                            sync_document_to_engine("Delete Curve Point", true, false);
+                        if (doc::is_curve_op_type(op->type) && op->tube_struct_mode == doc::TubeStructMode::Loft &&
+                            sel_.loft_station_idx >= 0 &&
+                            static_cast<size_t>(sel_.loft_station_idx) < op->tube_loft_stations.size()) {
+                            auto& st = op->tube_loft_stations[static_cast<size_t>(sel_.loft_station_idx)];
+                            if (sel_.loft_vert_idx >= 0) {
+                                if (st.verts.size() > 3u && static_cast<size_t>(sel_.loft_vert_idx) < st.verts.size()) {
+                                    st.verts.erase(st.verts.begin() + sel_.loft_vert_idx);
+                                    sel_.loft_vert_idx = std::clamp(
+                                        sel_.loft_vert_idx, 0, static_cast<int32_t>(st.verts.size()) - 1);
+                                    sync_document_to_engine("Delete Loft Vertex", true, false);
+                                } else {
+                                    last_status_ = "Loft station needs at least 3 vertices";
+                                }
+                            } else {
+                                if (op->tube_loft_stations.size() > 2u) {
+                                    op->tube_loft_stations.erase(op->tube_loft_stations.begin() + sel_.loft_station_idx);
+                                    sel_.loft_station_idx = std::clamp(
+                                        sel_.loft_station_idx, 0, static_cast<int32_t>(op->tube_loft_stations.size()) - 1);
+                                    sync_document_to_engine("Delete Loft Section", true, false);
+                                } else {
+                                    last_status_ = "Loft needs at least 2 stations";
+                                }
+                            }
+                            return;
+                        }
+                        if (doc::is_curve_op_type(op->type) && sel_.curve_point_idx >= 0) {
+                            if (op->curve_points.size() > 2u &&
+                                static_cast<size_t>(sel_.curve_point_idx) < op->curve_points.size()) {
+                                op->curve_points.erase(op->curve_points.begin() + sel_.curve_point_idx);
+                                sel_.curve_point_idx = std::min(
+                                    sel_.curve_point_idx,
+                                    static_cast<int32_t>(op->curve_points.size()) - 1);
+                                sync_document_to_engine("Delete Curve Point", true, false);
+                            } else {
+                                last_status_ = "Curve needs at least 2 control points";
+                            }
+                            return;
+                        }
+                        if (op->type == "bpoly" && sel_.bpoly_vert_idx >= 0) {
+                            auto verts = parse_bpoly_ui(*op);
+                            if (verts.size() > 3u && static_cast<size_t>(sel_.bpoly_vert_idx) < verts.size()) {
+                                verts.erase(verts.begin() + sel_.bpoly_vert_idx);
+                                sel_.bpoly_vert_idx = std::clamp(
+                                    sel_.bpoly_vert_idx, 0, static_cast<int32_t>(verts.size()) - 1);
+                                write_bpoly_ui(*op, verts);
+                                sync_document_to_engine("Delete BPoly Vertex", true, false);
+                            } else {
+                                last_status_ = "BPoly needs at least 3 vertices";
+                            }
                             return;
                         }
                     }
@@ -3756,6 +4606,16 @@ void StudioApp::draw_top_toolbar() {
         sp_btn("Wld", GizmoSpace::World, "World Action Axis (G)");
         sp_btn("Loc", GizmoSpace::Local, "Local Action Axis (X)");
         sp_btn("Scr", GizmoSpace::Screen, "Screen Action Axis (H)");
+        {
+            const bool is_ctr = (gizmo_.pivot_mode() == GizmoPivotMode::SelectionCenter);
+            if (!is_ctr) ImGui::PushStyleColor(ImGuiCol_Button, amber_act);
+            if (ImGui::Button(is_ctr ? "Ctr" : "Act", ImVec2(32.0f, 24.0f))) gizmo_.toggle_pivot_mode();
+            if (!is_ctr) ImGui::PopStyleColor();
+            annotate_ui_item("Gizmo Pivot Mode", "Toggle Selection Center vs Active Item pivot",
+                             is_ctr ? "toggle" : "toggle_active", is_ctr ? "Center" : "Active");
+            if (ImGui::IsItemHovered()) ImGui::SetTooltip("Multi-Select Pivot: Center (Ctr) vs Active Item (Act)");
+            ImGui::SameLine(0.0f, 2.0f);
+        }
 
         // Snapping & Utility Trio
         ImGui::SameLine(0.0f, 5.0f);
@@ -3778,7 +4638,7 @@ void StudioApp::draw_top_toolbar() {
 
         // ConjureSDF 1-Click CSG Boolean & Blend Bar
         doc::ObjectNode* sel_obj = doc::find_object(doc_, sel_.object_id);
-        doc::GroupDef* sel_grp = sel_obj ? doc::find_group_by_cid(doc_, sel_obj->cid) : nullptr;
+        doc::GroupDef* sel_grp = (sel_obj && !sel_obj->is_folder()) ? doc::find_group_by_cid(doc_, sel_obj->cid) : nullptr;
         doc::CsgOpNode* sel_op = (sel_.shape_mode && sel_grp) ? doc::find_op_recursive(sel_grp->ops, sel_.op_id) : nullptr;
 
         ImGui::SameLine(0.0f, 8.0f);
@@ -3926,81 +4786,106 @@ void StudioApp::draw_top_toolbar() {
 }
 
 namespace {
+struct ObjDragState {
+    uint32_t drag_id = 0u;
+    uint32_t target_id = 0u;
+    int placement = 1; // -1 before, 0 inside folder, +1 after
+};
+ObjDragState g_obj_dnd;
+
 struct StackDragState {
     uint32_t drag_op_id = 0u;
     uint32_t drop_op_id = 0u;
+    int placement = 1; // -1 before, 0 inside group, +1 after
 };
 StackDragState g_stack_dnd;
-
-bool move_op_relative_recursive(std::vector<doc::CsgOpNode>& ops, uint32_t src_id, uint32_t dst_id) {
-    int si = -1, di = -1;
-    for (int i = 0; i < static_cast<int>(ops.size()); ++i) {
-        if (ops[static_cast<size_t>(i)].id == src_id) si = i;
-        if (ops[static_cast<size_t>(i)].id == dst_id) di = i;
-    }
-    if (si >= 0 && di >= 0 && si != di) {
-        if (si < di) {
-            std::rotate(ops.begin() + si, ops.begin() + si + 1, ops.begin() + di + 1);
-        } else {
-            std::rotate(ops.begin() + di, ops.begin() + si, ops.begin() + si + 1);
-        }
-        return true;
-    }
-    for (auto& op : ops) {
-        if (move_op_relative_recursive(op.children, src_id, dst_id)) return true;
-    }
-    return false;
-}
 } // namespace
 
-void StudioApp::draw_op_node_tree(doc::GroupDef& grp, doc::CsgOpNode& op, int depth, int* pending_act) {
+void StudioApp::draw_op_node_tree(doc::GroupDef& grp, doc::CsgOpNode& op, int depth, int* pending_act, int scope_depth) {
     const ImTextureID atlas = host_.icon_atlas_texture_id();
+    const ImGuiIO& mio = ImGui::GetIO();
     ImGui::PushID(static_cast<int>(op.id));
     const float indent_px = float(depth) * 11.0f;
     if (indent_px > 0.0f) ImGui::Indent(indent_px);
 
-    const bool selected = sel_.shape_mode && (sel_.op_id == op.id);
+    const bool is_group = (op.type == "group");
+    const bool is_scope = doc::is_csg_scope_group(op);
+    const bool collapsed = is_group && collapsed_stack_op_ids_.contains(op.id);
+    const bool in_multi = sel_.shape_mode &&
+        (std::find(sel_.selected_op_ids.begin(), sel_.selected_op_ids.end(), op.id) != sel_.selected_op_ids.end());
+    const bool selected = sel_.shape_mode && ((sel_.op_id == op.id) || in_multi);
     const CsgVisualInfo csg = csg_visual_info(op.mode);
+    const ImVec4 bar_col = (is_group && !is_scope) ? ImVec4(0.32f, 0.56f, 0.78f, 1.0f) : csg.color;
     const float row_h = 21.0f;
     const float avail_row_w = std::max(80.0f, ImGui::GetContentRegionAvail().x);
 
-    // 1) Left ConjureSDF 3px semantic color accent bar
     const ImVec2 rp0 = ImGui::GetCursorScreenPos();
     ImDrawList* dl = ImGui::GetWindowDrawList();
     if (selected) {
-        dl->AddRectFilled(rp0, ImVec2(rp0.x + avail_row_w, rp0.y + row_h), IM_COL32(42, 68, 108, 150), 2.0f);
+        dl->AddRectFilled(rp0, ImVec2(rp0.x + avail_row_w, rp0.y + row_h),
+                          (sel_.op_id == op.id) ? IM_COL32(42, 68, 108, 165) : IM_COL32(34, 52, 84, 130), 2.0f);
     }
-    dl->AddRectFilled(rp0, ImVec2(rp0.x + 3.0f, rp0.y + row_h), ImGui::ColorConvertFloat4ToU32(csg.color), 1.0f);
+    dl->AddRectFilled(rp0, ImVec2(rp0.x + 3.0f, rp0.y + row_h), ImGui::ColorConvertFloat4ToU32(bar_col), 1.0f);
 
     ImGui::SetCursorScreenPos(ImVec2(rp0.x + 5.0f, rp0.y + 0.5f));
-    // 2) Clickable CSG Mode Pill (opens quick Boolean/Blend popup)
-    if (studio_icon_button(atlas, "##csgp", csg.icon, ImVec2(20.0f, 20.0f), 13.0f, nullptr, true, csg.color, ImVec4(1.0f, 1.0f, 1.0f, 1.0f))) {
-        sel_.op_id = op.id;
-        sel_.shape_mode = true;
+    float fold_w = 0.0f;
+    if (is_group) {
+        if (ImGui::SmallButton(collapsed ? ">##sfld" : "v##sfld")) {
+            if (collapsed) collapsed_stack_op_ids_.erase(op.id);
+            else collapsed_stack_op_ids_.insert(op.id);
+        }
+        fold_w = ImGui::GetItemRectSize().x + 2.0f;
+        ImGui::SameLine(0.0f, 2.0f);
+    }
+
+    // 2) Clickable Folder / CSG Scope Pill
+    const char* badge_fb = is_group ? (is_scope ? (op.mode == "sub" ? "SUB" : "SCP") : "FLD") : nullptr;
+    if (studio_icon_button(atlas, "##csgp", csg.icon, ImVec2(20.0f, 20.0f), 13.0f, badge_fb, true, bar_col, ImVec4(1.0f, 1.0f, 1.0f, 1.0f))) {
+        select_op_multi(op.id, false, false);
         focus_scope_ = FocusScope::Stack;
         ImGui::OpenPopup("##OpCsgQuickPop");
     }
     {
         char csg_sem[96];
-        std::snprintf(csg_sem, sizeof(csg_sem), "CSG Mode %s (%s)", csg.full_name, op.name.empty() ? op.type.c_str() : op.name.c_str());
-        annotate_ui_item(csg_sem, "Click badge for CSG Boolean & Blend popup", "button", csg.short_tag, nullptr, sel_.object_id, op.id);
+        std::snprintf(csg_sem, sizeof(csg_sem), "%s (%s)",
+                      is_group ? (is_scope ? "CSG Scope" : "Stack Folder") : csg.full_name,
+                      op.name.empty() ? op.type.c_str() : op.name.c_str());
+        annotate_ui_item(csg_sem, "Click badge for CSG Boolean / Folder Mode popup", "button",
+                         is_group ? (is_scope ? "SCP" : "FLD") : csg.short_tag, nullptr, sel_.object_id, op.id);
     }
     if (ImGui::IsItemHovered()) {
-        ImGui::SetTooltip("CSG Mode: %s (click to change)", csg.full_name);
+        if (is_group) {
+            ImGui::SetTooltip("%s | depth=%d/7\nClick to switch Pass-through Folder <-> CSG Scope",
+                              is_scope ? (std::string("CSG Scope: ") + csg.full_name).c_str()
+                                       : "Pass-through Folder (0 depth cost)",
+                              scope_depth);
+        } else {
+            ImGui::SetTooltip("CSG Mode: %s (click to change)", csg.full_name);
+        }
     }
     if (ImGui::BeginPopup("##OpCsgQuickPop")) {
-        ImGui::TextDisabled("%s (%s)", op.name.empty() ? op.type.c_str() : op.name.c_str(), op.type.c_str());
+        ImGui::TextDisabled("%s (%s)", op.name.empty() ? op.type.c_str() : op.name.c_str(),
+                            is_group ? (is_scope ? "CSG Scope" : "Stack Folder") : op.type.c_str());
         ImGui::Separator();
         const char* mvals[5]{"", "sub", "intersect", "inset", "rep"};
         for (int mi = 0; mi < 5; ++mi) {
             const auto mi_info = csg_visual_info(mvals[mi]);
+            const char* label = (is_group && mi == 0) ? "Folder / Union (0 depth if Hard)" : mi_info.full_name;
             const bool cur = (mi == 0 ? (op.mode.empty() || op.mode == "union") : (op.mode == mvals[mi]));
+            const uint32_t max_sub_d = is_group ? doc::max_subtree_csg_scope_depth(op) : 0u;
+            const bool block_scope = is_group && mi > 0 && !is_scope && (scope_depth + 1 + static_cast<int>(max_sub_d) > 7);
+            ImGui::BeginDisabled(block_scope);
             ImGui::PushStyleColor(ImGuiCol_Text, mi_info.color);
-            if (ImGui::MenuItem(mi_info.full_name, nullptr, cur)) {
+            if (ImGui::MenuItem(label, nullptr, cur)) {
                 op.mode = mvals[mi];
-                sync_document_to_engine("CSG Boolean Mode", true, false);
+                if (is_group && mi == 0) {
+                    op.has_blend = false;
+                    op.blend = 0.0f;
+                }
+                sync_document_to_engine(is_group ? "Group Mode" : "CSG Boolean Mode", true, false);
             }
             ImGui::PopStyleColor();
+            ImGui::EndDisabled();
         }
         ImGui::Separator();
         const bool hard = (!op.has_blend || op.blend <= 1e-4f);
@@ -4033,19 +4918,20 @@ void StudioApp::draw_op_node_tree(doc::GroupDef& grp, doc::CsgOpNode& op, int de
     // 3) Primitive type micro-icon
     ImGui::SameLine(0.0f, 3.0f);
     ImGui::SetCursorPosY(ImGui::GetCursorPosY() + 3.0f);
-    studio_icon_badge(atlas, primitive_icon_for_type(op.type), 14.0f, ImVec4(0.84f, 0.88f, 0.94f, 1.0f));
+    studio_icon_badge(atlas, primitive_icon_for_type(op.type), 14.0f,
+                      is_group ? ImVec4(0.95f, 0.80f, 0.45f, 1.0f) : ImVec4(0.84f, 0.88f, 0.94f, 1.0f));
 
     const bool show_right_pill = (avail_row_w >= 175.0f);
     const float pill_w = show_right_pill ? 52.0f : 0.0f;
-    const float used_left = 5.0f + 20.0f + 3.0f + (atlas != 0 ? 18.0f : 0.0f);
+    const float used_left = 5.0f + fold_w + 20.0f + 3.0f + (atlas != 0 ? 18.0f : 0.0f);
     const float name_w = std::max(44.0f, avail_row_w - used_left - (show_right_pill ? (pill_w + 4.0f) : 2.0f));
 
-    // 4) Selectable Op Name + Drag&Drop Reorder
     const char* name_c = op.name.empty() ? op.type.c_str() : op.name.c_str();
-    char mod_suffix[24] = "";
+    char mod_suffix[32] = "";
     {
         char* p = mod_suffix;
         char* end = mod_suffix + sizeof(mod_suffix);
+        if (is_group) p += std::snprintf(p, size_t(end - p), is_scope ? " [S%d]" : " [F:%zu]", is_scope ? (scope_depth + 1) : op.children.size());
         if (op.has_m_flag && (op.m_flag & 7) != 0) p += std::snprintf(p, size_t(end - p), " M");
         if (op.has_array && op.array.is_active()) p += std::snprintf(p, size_t(end - p), " A");
         if (op.k_count > 1u || op.k_dihedral) p += std::snprintf(p, size_t(end - p), " K%u", op.k_count);
@@ -4074,21 +4960,21 @@ void StudioApp::draw_op_node_tree(doc::GroupDef& grp, doc::CsgOpNode& op, int de
         }
         annotate_ui_item("Rename Shape Input", "Type shape name and press Enter", "text_input", rename_op_buf_, nullptr, sel_.object_id, op.id);
     } else {
-        if (ImGui::Selectable(disp_lbl, selected, ImGuiSelectableFlags_AllowDoubleClick, ImVec2(name_w, 19.0f)) ||
-            ImGui::IsItemClicked(ImGuiMouseButton_Right)) {
-            sel_.op_id = op.id;
-            sel_.shape_mode = true;
+        if (ImGui::Selectable(disp_lbl, selected, ImGuiSelectableFlags_AllowDoubleClick, ImVec2(name_w, 19.0f))) {
+            select_op_multi(op.id, mio.KeyShift, mio.KeyCtrl);
             focus_scope_ = FocusScope::Stack;
-            sel_.mirror_x_side = false;
-            sel_.mirror_copy_mask = 0u;
-            gizmo_.reset_drag();
             if (ImGui::IsMouseDoubleClicked(ImGuiMouseButton_Left)) {
                 renaming_op_id_ = op.id;
                 renaming_op_focus_pending_ = true;
                 std::snprintf(rename_op_buf_, sizeof(rename_op_buf_), "%s", op.name.c_str());
             }
         }
-        annotate_ui_item(name_c, op.type.c_str(), "tree_item", csg.short_tag, nullptr, sel_.object_id, op.id);
+        if (ImGui::IsItemClicked(ImGuiMouseButton_Right)) {
+            if (!selected) select_op_multi(op.id, false, false);
+            focus_scope_ = FocusScope::Stack;
+        }
+        annotate_ui_item(name_c, op.type.c_str(), selected ? "tree_item_selected" : "tree_item",
+                         is_group ? (is_scope ? "CSG_SCOPE" : "FOLDER") : csg.short_tag, nullptr, sel_.object_id, op.id);
         if (sel_.op_id == op.id && last_scrolled_op_id_ != sel_.op_id) {
             ImGui::SetScrollHereY(0.5f);
             last_scrolled_op_id_ = sel_.op_id;
@@ -4100,90 +4986,130 @@ void StudioApp::draw_op_node_tree(doc::GroupDef& grp, doc::CsgOpNode& op, int de
             ImGui::EndDragDropSource();
         }
         if (ImGui::BeginDragDropTarget()) {
+            const ImVec2 rmin = ImGui::GetItemRectMin();
+            const ImVec2 rmax = ImGui::GetItemRectMax();
+            const float rh = std::max(1.0f, rmax.y - rmin.y);
+            const float frac = std::clamp((mio.MousePos.y - rmin.y) / rh, 0.0f, 1.0f);
+            int place = 1;
+            if (is_group) {
+                if (frac < 0.28f) place = -1;
+                else if (frac <= 0.72f) place = 0;
+                else place = 1;
+            } else {
+                place = (frac < 0.50f) ? -1 : 1;
+            }
+            if (const ImGuiPayload* peek = ImGui::GetDragDropPayload();
+                peek && peek->IsDataType("STUDIO_CSG_OP")) {
+                if (place < 0) dl->AddLine(ImVec2(rp0.x, rmin.y), ImVec2(rp0.x + avail_row_w, rmin.y), IM_COL32(80, 210, 255, 255), 2.0f);
+                else if (place == 0) dl->AddRect(rmin, rmax, IM_COL32(255, 195, 70, 255), 2.0f, 0, 2.0f);
+                else dl->AddLine(ImVec2(rp0.x, rmax.y), ImVec2(rp0.x + avail_row_w, rmax.y), IM_COL32(80, 210, 255, 255), 2.0f);
+            }
             if (const ImGuiPayload* pl = ImGui::AcceptDragDropPayload("STUDIO_CSG_OP")) {
                 if (pl->Data && pl->DataSize == static_cast<int>(sizeof(uint32_t))) {
                     g_stack_dnd.drag_op_id = *static_cast<const uint32_t*>(pl->Data);
                     g_stack_dnd.drop_op_id = op.id;
+                    g_stack_dnd.placement = place;
                 }
             }
             ImGui::EndDragDropTarget();
         }
         if (ImGui::IsItemHovered()) {
-            ImGui::SetTooltip("%s (%s) | %s%s\nDrag to reorder stack | Double-click to rename | Click badge for CSG/Blend",
-                              name_c, op.type.c_str(), csg.full_name,
-                              op.has_blend ? (" | Blend " + std::to_string(op.blend).substr(0, 4) + "mm").c_str() : "");
+            ImGui::SetTooltip("%s (%s) | %s\nShift/Ctrl-click multi-select | Drag Before/Inside(folder)/After",
+                              name_c, op.type.c_str(), is_group ? (is_scope ? "CSG Scope" : "Stack Folder") : csg.full_name);
         }
         if (pending_act && ImGui::BeginPopupContextItem("op_ctx")) {
+            const uint32_t total_geom = doc::count_geometry_ops_in_group(grp);
+            const uint32_t sub_geom = count_geometry_ops_in_subtree(op);
             if (ImGui::MenuItem("Rename Shape")) *pending_act = 7;
-            if (ImGui::MenuItem("Wrap in Sub-Group")) *pending_act = 8;
+            if (ImGui::MenuItem("New Stack Folder")) *pending_act = 10;
+            if (ImGui::MenuItem("Group Selected (Folder)")) *pending_act = 11;
+            if (ImGui::MenuItem("Wrap CSG Sub")) *pending_act = 8;
+            if (is_group && ImGui::MenuItem("Ungroup (Ctrl+Shift+G)")) *pending_act = 12;
             if (ImGui::MenuItem("+ Child Box")) *pending_act = 9;
             ImGui::Separator();
             if (ImGui::MenuItem("Copy Shape (Ctrl+C)")) *pending_act = 1;
-            if (ImGui::MenuItem("Cut Shape (Ctrl+X)")) *pending_act = 2;
+            if (ImGui::MenuItem("Cut Shape (Ctrl+X)", nullptr, false, total_geom > sub_geom)) *pending_act = 2;
             if (ImGui::MenuItem("Paste Shape (Ctrl+V)", nullptr, false, clipboard_.has_payload())) *pending_act = 3;
             if (ImGui::MenuItem("Paste Shape Local", nullptr, false, clipboard_.has_payload())) *pending_act = 4;
             if (ImGui::MenuItem("Duplicate Shape (Ctrl+D)")) *pending_act = 5;
             ImGui::Separator();
-            if (ImGui::MenuItem("Delete Shape (Del)", nullptr, false, grp.ops.size() > 1u)) *pending_act = 6;
+            if (ImGui::MenuItem("Delete Shape (Del)", nullptr, false, total_geom > sub_geom)) *pending_act = 6;
             ImGui::EndPopup();
         }
     }
 
-    // 5) Right-aligned scrubbable Blend k capsule (click = toggle, horizontal drag = scrub mm)
+    // 5) Right-aligned Fold / Blend k capsule
     if (show_right_pill) {
         ImGui::SameLine(0.0f, 4.0f);
-        char bk_lbl[28];
-        if (!op.has_blend || op.blend <= 1e-4f) {
-            std::snprintf(bk_lbl, sizeof(bk_lbl), "Hrd##bk");
+        if (is_group && !is_scope) {
+            ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.16f, 0.24f, 0.34f, 1.0f));
+            if (ImGui::Button("FOLD##bk", ImVec2(pill_w, 19.0f))) {
+                select_op_multi(op.id, false, false);
+                ungroup_selected_stack_group();
+            }
+            ImGui::PopStyleColor();
+            if (ImGui::IsItemHovered()) ImGui::SetTooltip("Pass-through Folder (0 CSG depth)\nClick to Ungroup");
         } else {
-            const char pfx = (op.blend_style == 1u) ? 'C' : (op.blend_style == 2u ? 'I' : 'S');
-            std::snprintf(bk_lbl, sizeof(bk_lbl), "%c%.1f##bk", pfx, op.blend);
-        }
-        const bool is_b = op.has_blend && op.blend > 1e-4f;
-        ImGui::PushStyleColor(ImGuiCol_Button, is_b ? ImVec4(0.18f, 0.28f, 0.42f, 1.0f) : ImVec4(0.13f, 0.14f, 0.17f, 1.0f));
-        ImGui::Button(bk_lbl, ImVec2(pill_w, 19.0f));
-        ImGui::PopStyleColor();
-        if (ImGui::IsItemActivated()) {
-            history_.begin_drag("Scrub Blend k", doc_, sel_);
-        }
-        if (ImGui::IsItemActive() && ImGui::IsMouseDragging(ImGuiMouseButton_Left, 2.0f)) {
-            const float dx = ImGui::GetIO().MouseDelta.x;
-            if (std::abs(dx) > 0.0f) {
-                op.blend = std::clamp(op.blend + dx * 0.15f, 0.0f, 32.0f);
-                op.has_blend = (op.blend > 1e-4f);
-                camera_dirty_ = true;
-                sync_document_to_engine("", false, false);
-            }
-        } else if (ImGui::IsItemDeactivatedAfterEdit()) {
-            history_.commit_drag(doc_, sel_);
-        } else if (ImGui::IsItemHovered() && ImGui::IsMouseReleased(ImGuiMouseButton_Left) &&
-                   !ImGui::IsMouseDragging(ImGuiMouseButton_Left, 2.0f)) {
-            if (op.has_blend && op.blend > 1e-4f) {
-                op.has_blend = false;
-                op.blend = 0.0f;
+            char bk_lbl[28];
+            if (!op.has_blend || op.blend <= 1e-4f) {
+                std::snprintf(bk_lbl, sizeof(bk_lbl), "Hrd##bk");
             } else {
-                op.has_blend = true;
-                op.blend = 3.0f;
+                const char pfx = (op.blend_style == 1u) ? 'C' : (op.blend_style == 2u ? 'I' : 'S');
+                std::snprintf(bk_lbl, sizeof(bk_lbl), "%c%.1f##bk", pfx, op.blend);
             }
-            sync_document_to_engine("Toggle Smooth Blend", true, false);
+            const bool is_b = op.has_blend && op.blend > 1e-4f;
+            ImGui::PushStyleColor(ImGuiCol_Button, is_b ? ImVec4(0.18f, 0.28f, 0.42f, 1.0f) : ImVec4(0.13f, 0.14f, 0.17f, 1.0f));
+            ImGui::Button(bk_lbl, ImVec2(pill_w, 19.0f));
+            ImGui::PopStyleColor();
+            if (ImGui::IsItemActivated()) {
+                history_.begin_drag("Scrub Blend k", doc_, sel_);
+            }
+            if (ImGui::IsItemActive() && ImGui::IsMouseDragging(ImGuiMouseButton_Left, 2.0f)) {
+                const float dx = ImGui::GetIO().MouseDelta.x;
+                if (std::abs(dx) > 0.0f) {
+                    op.blend = std::clamp(op.blend + dx * 0.15f, 0.0f, 32.0f);
+                    op.has_blend = (op.blend > 1e-4f);
+                    camera_dirty_ = true;
+                    sync_document_to_engine("", false, false);
+                }
+            } else if (ImGui::IsItemDeactivatedAfterEdit()) {
+                history_.commit_drag(doc_, sel_);
+            } else if (ImGui::IsItemHovered() && ImGui::IsMouseReleased(ImGuiMouseButton_Left) &&
+                       !ImGui::IsMouseDragging(ImGuiMouseButton_Left, 2.0f)) {
+                if (op.has_blend && op.blend > 1e-4f) {
+                    op.has_blend = false;
+                    op.blend = 0.0f;
+                } else {
+                    op.has_blend = true;
+                    op.blend = 3.0f;
+                }
+                sync_document_to_engine("Toggle Smooth Blend", true, false);
+            }
+            if (ImGui::IsItemHovered()) {
+                ImGui::SetTooltip("Click: Hard <-> Smooth 3mm | Drag Left/Right: Scrub Blend k");
+            }
+            annotate_ui_item("Blend k Pill", "Click Hard <-> Smooth 3mm or drag horizontally", "button", bk_lbl, nullptr, sel_.object_id, op.id);
         }
-        if (ImGui::IsItemHovered()) {
-            ImGui::SetTooltip("Click: Hard <-> Smooth 3mm | Drag Left/Right: Scrub Blend k");
-        }
-        annotate_ui_item("Blend k Pill", "Click Hard <-> Smooth 3mm or drag horizontally", "button", bk_lbl, nullptr, sel_.object_id, op.id);
     }
 
     if (indent_px > 0.0f) ImGui::Unindent(indent_px);
     ImGui::PopID();
 
-    for (auto& ch : op.children) {
-        draw_op_node_tree(grp, ch, depth + 1, pending_act);
+    if (!collapsed) {
+        const int next_scope_depth = scope_depth + (is_scope ? 1 : 0);
+        for (auto& ch : op.children) {
+            draw_op_node_tree(grp, ch, depth + 1, pending_act, next_scope_depth);
+        }
     }
 }
 
 void StudioApp::draw_shared_target_stack(float child_h) {
     const ImTextureID atlas = host_.icon_atlas_texture_id();
     doc::ObjectNode* cur_obj = doc::find_object(doc_, sel_.object_id);
+    if (cur_obj && cur_obj->is_folder()) {
+        ImGui::TextDisabled("Folder selected (%s). Select a child object for CSG Stack.", cur_obj->name.c_str());
+        return;
+    }
     doc::GroupDef* grp = cur_obj ? doc::find_group_by_cid(doc_, cur_obj->cid) : nullptr;
     const uint32_t eff_cid_users = cur_obj ? doc::count_cid_users(doc_, cur_obj->cid) : 0u;
 
@@ -4199,6 +5125,7 @@ void StudioApp::draw_shared_target_stack(float child_h) {
         ImGui::SetNextItemWidth(-1.0f);
         if (ImGui::BeginCombo("##TgtStackObj", cur_obj->name.c_str())) {
             for (const auto& o : doc_.objects) {
+                if (o.is_folder()) continue;
                 ImGui::PushID(static_cast<int>(o.id));
                 if (ImGui::Selectable(o.name.c_str(), o.id == cur_obj->id)) {
                     select_object(o.id, 0);
@@ -4210,28 +5137,38 @@ void StudioApp::draw_shared_target_stack(float child_h) {
     }
 
     if (sel_.op_id != 0) {
-        if (studio_icon_button(atlas, "##OpUp", StudioIconId::MoveUp, ImVec2(22.0f, 19.0f), 12.0f, "Up")) {
+        if (studio_icon_button(atlas, "##OpUp", StudioIconId::MoveUp, ImVec2(20.0f, 19.0f), 12.0f, "Up")) {
             if (doc::move_op_in_group(*grp, sel_.op_id, -1)) sync_document_to_engine("Reorder CSG Op", true, false);
         }
         if (ImGui::IsItemHovered()) ImGui::SetTooltip("Move Op Up");
         ImGui::SameLine(0.0f, 2.0f);
-        if (studio_icon_button(atlas, "##OpDn", StudioIconId::MoveDown, ImVec2(22.0f, 19.0f), 12.0f, "Dn")) {
+        if (studio_icon_button(atlas, "##OpDn", StudioIconId::MoveDown, ImVec2(20.0f, 19.0f), 12.0f, "Dn")) {
             if (doc::move_op_in_group(*grp, sel_.op_id, +1)) sync_document_to_engine("Reorder CSG Op", true, false);
         }
         if (ImGui::IsItemHovered()) ImGui::SetTooltip("Move Op Down");
         ImGui::SameLine(0.0f, 2.0f);
-        if (studio_icon_button(atlas, "##OpDup", StudioIconId::Duplicate, ImVec2(22.0f, 19.0f), 12.0f, "Dup")) {
-            uint32_t nid = 0;
-            if (doc::duplicate_op_in_group(doc_, *grp, sel_.op_id, &nid)) {
-                sel_.op_id = nid;
-                sel_.shape_mode = true;
-                focus_scope_ = FocusScope::Stack;
-                sync_document_to_engine("Duplicate CSG Op", true, false);
+        if (ImGui::SmallButton("+Fld##OpFld")) {
+            const uint32_t fid = doc::add_csg_folder_to_group(doc_, *grp, sel_.op_id, "Folder");
+            if (fid != 0u) {
+                select_op_multi(fid, false, false);
+                sync_document_to_engine("New Stack Folder", true, false);
             }
+        }
+        if (ImGui::IsItemHovered()) ImGui::SetTooltip("New Pass-through CSG Stack Folder");
+        ImGui::SameLine(0.0f, 2.0f);
+        if (ImGui::SmallButton("Grp##OpGrp")) {
+            group_selected_ops_in_stack("", 0.0f);
+        }
+        if (ImGui::IsItemHovered()) ImGui::SetTooltip("Group Selected Ops into Folder (Ctrl+G)");
+        ImGui::SameLine(0.0f, 2.0f);
+        if (studio_icon_button(atlas, "##OpDup", StudioIconId::Duplicate, ImVec2(20.0f, 19.0f), 12.0f, "Dup")) {
+            focus_scope_ = FocusScope::Stack;
+            sel_.shape_mode = true;
+            duplicate_selected();
         }
         if (ImGui::IsItemHovered()) ImGui::SetTooltip("Duplicate Shape (Ctrl+D)");
         ImGui::SameLine(0.0f, 2.0f);
-        if (studio_icon_button(atlas, "##OpCp", StudioIconId::CopyAttr, ImVec2(22.0f, 19.0f), 12.0f, "Cp")) {
+        if (studio_icon_button(atlas, "##OpCp", StudioIconId::CopyAttr, ImVec2(20.0f, 19.0f), 12.0f, "Cp")) {
             focus_scope_ = FocusScope::Stack;
             sel_.shape_mode = true;
             copy_selected();
@@ -4239,24 +5176,32 @@ void StudioApp::draw_shared_target_stack(float child_h) {
         if (ImGui::IsItemHovered()) ImGui::SetTooltip("Copy Shape (Ctrl+C)");
         ImGui::SameLine(0.0f, 2.0f);
         ImGui::BeginDisabled(!clipboard_.has_payload());
-        if (studio_icon_button(atlas, "##OpPs", StudioIconId::PasteAttr, ImVec2(22.0f, 19.0f), 12.0f, "Ps")) {
+        if (studio_icon_button(atlas, "##OpPs", StudioIconId::PasteAttr, ImVec2(20.0f, 19.0f), 12.0f, "Ps")) {
             focus_scope_ = FocusScope::Stack;
             paste_clipboard(false, false);
         }
         ImGui::EndDisabled();
         ImGui::SameLine(0.0f, 2.0f);
-        ImGui::BeginDisabled(grp->ops.size() <= 1u);
-        if (studio_icon_button(atlas, "##OpDel", StudioIconId::DeleteTrash, ImVec2(22.0f, 19.0f), 12.0f, "Del")) {
-            if (doc::delete_op_in_group(*grp, sel_.op_id)) {
-                sel_.op_id = 0;
-                ensure_valid_selection();
-                sync_document_to_engine("Delete CSG Op", true, false);
-            }
+        const uint32_t total_geom = doc::count_geometry_ops_in_group(*grp);
+        const auto* active_op_ptr = doc::find_op_recursive(grp->ops, sel_.op_id);
+        const bool can_del_op = (total_geom > 1u) || (active_op_ptr && active_op_ptr->type == "group" && count_geometry_ops_in_subtree(*active_op_ptr) == 0u);
+        ImGui::BeginDisabled(!can_del_op);
+        if (studio_icon_button(atlas, "##OpDel", StudioIconId::DeleteTrash, ImVec2(20.0f, 19.0f), 12.0f, "Del")) {
+            focus_scope_ = FocusScope::Stack;
+            sel_.shape_mode = true;
+            delete_selected();
         }
         ImGui::EndDisabled();
         ImGui::SameLine(0.0f, 2.0f);
-        if (ImGui::Button("...##OpMore", ImVec2(24.0f, 19.0f))) ImGui::OpenPopup("##OpMoreMenu");
+        if (ImGui::Button("...##OpMore", ImVec2(22.0f, 19.0f))) ImGui::OpenPopup("##OpMoreMenu");
         if (ImGui::BeginPopup("##OpMoreMenu")) {
+            if (ImGui::MenuItem("Wrap CSG Sub")) group_selected_ops_in_stack("sub", 0.0f);
+            if (ImGui::MenuItem("Wrap CSG Smooth Union (3mm)")) group_selected_ops_in_stack("", 3.0f);
+            if (ImGui::MenuItem("Ungroup Folder/Scope (Ctrl+Shift+G)", nullptr, false,
+                                active_op_ptr && active_op_ptr->type == "group")) {
+                ungroup_selected_stack_group();
+            }
+            ImGui::Separator();
             if (ImGui::MenuItem("Cut Shape (Ctrl+X)")) {
                 focus_scope_ = FocusScope::Stack;
                 sel_.shape_mode = true;
@@ -4275,19 +5220,22 @@ void StudioApp::draw_shared_target_stack(float child_h) {
     g_stack_dnd = {};
     ImGui::BeginChild("##CsgStackList", ImVec2(0.0f, child_h), true);
     if (grp) {
+        const int base_scope = (doc::count_geometry_ops_in_group(*grp) > 1u) ? 1 : 0;
         for (auto& op : grp->ops) {
-            draw_op_node_tree(*grp, op, 0, &pending_stack_act);
+            draw_op_node_tree(*grp, op, 0, &pending_stack_act, base_scope);
         }
     }
     ImGui::EndChild();
 
     if (grp && g_stack_dnd.drag_op_id != 0u && g_stack_dnd.drop_op_id != 0u &&
         g_stack_dnd.drag_op_id != g_stack_dnd.drop_op_id) {
-        if (move_op_relative_recursive(grp->ops, g_stack_dnd.drag_op_id, g_stack_dnd.drop_op_id)) {
-            sync_document_to_engine("Reorder CSG Op", true, false);
+        if (doc::move_op_relative_tree(*grp, g_stack_dnd.drag_op_id, g_stack_dnd.drop_op_id, g_stack_dnd.placement)) {
+            sync_document_to_engine("Reorder CSG Stack", true, false);
+        } else {
+            last_status_ = "Cannot move op inside itself or exceed CSG depth 8";
         }
     }
-    if (pending_stack_act != 0) {
+    if (pending_stack_act != 0 && grp) {
         focus_scope_ = FocusScope::Stack;
         sel_.shape_mode = true;
         if (pending_stack_act == 1) copy_selected();
@@ -4296,24 +5244,30 @@ void StudioApp::draw_shared_target_stack(float child_h) {
         else if (pending_stack_act == 4) paste_clipboard(false, true);
         else if (pending_stack_act == 5) duplicate_selected();
         else if (pending_stack_act == 6) delete_selected();
-        else if (pending_stack_act == 7 && grp && sel_.op_id != 0u) {
+        else if (pending_stack_act == 7 && sel_.op_id != 0u) {
             if (const auto* op_p = doc::find_op_recursive(grp->ops, sel_.op_id)) {
                 renaming_op_id_ = op_p->id;
                 renaming_op_focus_pending_ = true;
                 std::snprintf(rename_op_buf_, sizeof(rename_op_buf_), "%s", op_p->name.c_str());
             }
-        } else if (pending_stack_act == 8 && grp && sel_.op_id != 0u) {
-            uint32_t gid = 0u;
-            if (wrap_op_in_subgroup(doc_, grp->ops, sel_.op_id, &gid)) {
-                sel_.op_id = gid;
-                sync_document_to_engine("Wrap in Sub-Group", true, false);
-            }
-        } else if (pending_stack_act == 9 && grp && sel_.op_id != 0u) {
+        } else if (pending_stack_act == 8 && sel_.op_id != 0u) {
+            group_selected_ops_in_stack("sub", 0.0f);
+        } else if (pending_stack_act == 9 && sel_.op_id != 0u) {
             const uint32_t nid = add_child_box_to_op(doc_, grp->ops, sel_.op_id);
             if (nid != 0u) {
-                sel_.op_id = nid;
+                select_op_multi(nid, false, false);
                 sync_document_to_engine("Add Child Box", true, false);
             }
+        } else if (pending_stack_act == 10) {
+            const uint32_t fid = doc::add_csg_folder_to_group(doc_, *grp, sel_.op_id, "Folder");
+            if (fid != 0u) {
+                select_op_multi(fid, false, false);
+                sync_document_to_engine("New Stack Folder", true, false);
+            }
+        } else if (pending_stack_act == 11) {
+            group_selected_ops_in_stack("", 0.0f);
+        } else if (pending_stack_act == 12) {
+            ungroup_selected_stack_group();
         }
     }
 }
@@ -4346,10 +5300,11 @@ void StudioApp::draw_outliner_panel(float body_h) {
         const char* tip;
         const char* test_id;
     };
-    const RailTabDef kRailTabs[5] = {
+    const RailTabDef kRailTabs[6] = {
         {LeftPanelTab::Scene, StudioIconId::ViewBricks, "Scene", "Objects & CSG Stack (Scene)", "##Tab_Scene"},
-        {LeftPanelTab::Create, StudioIconId::NewDoc, "+Add", "Primitives, Tubes & Creatures (+Add)", "##Tab_Add"},
+        {LeftPanelTab::Create, StudioIconId::NewDoc, "+Add", "Primitives, Tubes & Contours (+Add)", "##Tab_Add"},
         {LeftPanelTab::Sculpt, StudioIconId::Brush, "Sclpt", "Sculpt Pen & SpaceNav 6DoF (Sculpt)", "##Tab_Sculpt"},
+        {LeftPanelTab::Rig, StudioIconId::PrimBicapsule, "Rig", "Creature & Rig Generator (F3)", "##Tab_Rig"},
         {LeftPanelTab::View, StudioIconId::ViewModelClay, "View", "Shading, Overlays, Camera & Ref Planes (View)", "##Tab_View"},
         {LeftPanelTab::Browser, StudioIconId::BrowserDocs, "Files", "Project Browser (.mcsg / .sdfdoc)", "##Tab_Files"}
     };
@@ -4359,7 +5314,7 @@ void StudioApp::draw_outliner_panel(float body_h) {
         ImGui::PushStyleColor(ImGuiCol_ChildBg, ImVec4(0.082f, 0.090f, 0.114f, 1.0f));
         ImGui::BeginChild("##LeftTabRail", ImVec2(44.0f, 0.0f), false, ImGuiWindowFlags_NoScrollbar);
         ImDrawList* rdl = ImGui::GetWindowDrawList();
-        for (int ti = 0; ti < 5; ++ti) {
+        for (int ti = 0; ti < 6; ++ti) {
             const auto& rt = kRailTabs[ti];
             const bool act = (left_tab_ == rt.tab);
             ImGui::PushID(ti);
@@ -4369,7 +5324,7 @@ void StudioApp::draw_outliner_panel(float body_h) {
             } else {
                 ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.098f, 0.108f, 0.133f, 1.0f));
             }
-            if (ImGui::Button(rt.test_id, ImVec2(36.0f, 40.0f))) {
+            if (ImGui::Button(rt.test_id, ImVec2(36.0f, 34.0f))) {
                 left_tab_ = rt.tab;
                 if (rt.tab == LeftPanelTab::Browser) refresh_project_browser();
             }
@@ -4382,14 +5337,14 @@ void StudioApp::draw_outliner_panel(float body_h) {
             }
             if (atlas != 0) {
                 const IconUvRect uv = icon_uv_rect(rt.icon);
-                const ImVec2 ic0(bmin.x + 10.0f, bmin.y + 4.0f);
-                rdl->AddImage(ImTextureRef(atlas), ic0, ImVec2(ic0.x + 16.0f, ic0.y + 16.0f),
+                const ImVec2 ic0(bmin.x + 11.0f, bmin.y + 3.0f);
+                rdl->AddImage(ImTextureRef(atlas), ic0, ImVec2(ic0.x + 14.0f, ic0.y + 14.0f),
                               ImVec2(uv.u0, uv.v0), ImVec2(uv.u1, uv.v1),
                               act ? IM_COL32(255, 210, 145, 255) : IM_COL32(215, 222, 235, 255));
             }
-            ImGui::PushFont(nullptr, 11.5f);
+            ImGui::PushFont(nullptr, 11.0f);
             const ImVec2 ts = ImGui::CalcTextSize(rt.short_lbl);
-            rdl->AddText(ImVec2(bmin.x + std::max(1.0f, 0.5f * (36.0f - ts.x)), bmin.y + 22.0f),
+            rdl->AddText(ImVec2(bmin.x + std::max(1.0f, 0.5f * (36.0f - ts.x)), bmin.y + 18.0f),
                          act ? IM_COL32(255, 240, 215, 255) : IM_COL32(175, 184, 200, 255),
                          rt.short_lbl);
             ImGui::PopFont();
@@ -4423,13 +5378,13 @@ void StudioApp::draw_outliner_panel(float body_h) {
     } else {
         // Narrow fallback header bar so 180px/220px test layouts never squeeze content!
         const float avail_rw = std::max(100.0f, ImGui::GetContentRegionAvail().x);
-        const float tw5 = std::max(22.0f, (avail_rw - 8.0f) / 5.0f);
-        for (int ti = 0; ti < 5; ++ti) {
+        const float tw6 = std::max(20.0f, (avail_rw - 10.0f) / 6.0f);
+        for (int ti = 0; ti < 6; ++ti) {
             if (ti > 0) ImGui::SameLine(0.0f, 2.0f);
             const bool act = (left_tab_ == kRailTabs[ti].tab);
             char rid[16];
             std::snprintf(rid, sizeof(rid), "##NRT%d", ti);
-            if (studio_icon_button(atlas, rid, kRailTabs[ti].icon, ImVec2(tw5, 22.0f), 13.0f,
+            if (studio_icon_button(atlas, rid, kRailTabs[ti].icon, ImVec2(tw6, 22.0f), 13.0f,
                                    kRailTabs[ti].short_lbl, act, amber_act)) {
                 left_tab_ = kRailTabs[ti].tab;
                 if (left_tab_ == LeftPanelTab::Browser) refresh_project_browser();
@@ -4443,8 +5398,8 @@ void StudioApp::draw_outliner_panel(float body_h) {
     ImGui::BeginChild("##LeftTabContent", ImVec2(0.0f, 0.0f), false);
     if (ImGui::GetScrollX() != 0.0f) ImGui::SetScrollX(0.0f);
     doc::ObjectNode* mut_obj = doc::find_object(doc_, sel_.object_id);
-    doc::GroupDef* grp = mut_obj ? doc::find_group_by_cid(doc_, mut_obj->cid) : nullptr;
-    const uint32_t cid_users = mut_obj ? doc::count_cid_users(doc_, mut_obj->cid) : 0u;
+    doc::GroupDef* grp = (mut_obj && !mut_obj->is_folder()) ? doc::find_group_by_cid(doc_, mut_obj->cid) : nullptr;
+    const uint32_t cid_users = (mut_obj && !mut_obj->is_folder()) ? doc::count_cid_users(doc_, mut_obj->cid) : 0u;
     const float avail_w = std::max(110.0f, ImGui::GetContentRegionAvail().x);
     const float sp = ImGui::GetStyle().ItemSpacing.x;
 
@@ -4470,18 +5425,27 @@ void StudioApp::draw_outliner_panel(float body_h) {
                     }
                 }
                 sel_.op_id = nid;
+                sel_.selected_op_ids = {nid};
+                op_sel_anchor_id_ = nid;
                 sel_.shape_mode = true;
                 sel_.mirror_x_side = false;
-                sel_.curve_point_idx = is_curve ? 0 : -1;
+                sel_.curve_point_idx = -1;
+                sel_.bpoly_vert_idx = -1;
                 sync_document_to_engine(std::string("Add ") + lbl, true, false);
             } else {
                 uint32_t op_id = 0;
                 const std::string uname = doc::make_unique_numbered_object_name(
                     doc_, doc::default_object_prefix_for_primitive(prim));
-                sel_.object_id = doc::add_object_with_primitive(doc_, uname, prim, &op_id);
+                const uint32_t new_oid = doc::add_object_with_primitive(doc_, uname, prim, &op_id);
+                sel_.object_id = new_oid;
+                sel_.selected_object_ids = {new_oid};
+                obj_sel_anchor_id_ = new_oid;
                 sel_.op_id = op_id;
+                sel_.selected_op_ids = {op_id};
+                op_sel_anchor_id_ = op_id;
                 sel_.shape_mode = true;
-                sel_.curve_point_idx = is_curve ? 0 : -1;
+                sel_.curve_point_idx = -1;
+                sel_.bpoly_vert_idx = -1;
                 sync_document_to_engine(std::string("Add ") + prim, true, false);
             }
             if (is_curve) {
@@ -4542,68 +5506,102 @@ void StudioApp::draw_outliner_panel(float body_h) {
                 ImGui::SameLine(0.0f, 2.0f);
                 if (studio_icon_button(atlas, "##qaNewO", StudioIconId::NewDoc, qsz, 14.0f, nullptr)) {
                     uint32_t op_id = 0;
-                    sel_.object_id = doc::add_object_with_primitive(
+                    const uint32_t nid = doc::add_object_with_primitive(
                         doc_, doc::make_unique_numbered_object_name(doc_, "BoxObj"), "cube", &op_id);
+                    select_object(nid, 0u);
                     sel_.op_id = op_id;
-                    sel_.mirror_x_side = false;
+                    sel_.selected_op_ids = {op_id};
                     sync_document_to_engine("Add Box Object", true, false);
                 }
                 annotate_ui_item("+New Box Object", "Add new standalone Box object", "button");
                 if (ImGui::IsItemHovered()) ImGui::SetTooltip("+New Box Object");
+
+                const ImVec2 qsz_s(qw6, 20.0f);
+                spawn_pal_prim("##qaBPoly", "BPoly 2D", StudioIconId::PrimBPoly, "bpoly", nullptr, false, false, "BPoly Contour Shape", qsz_s); ImGui::SameLine(0.0f, 2.0f);
+                spawn_pal_prim("##qaCir", "Circle 2D", StudioIconId::PrimCircle, "circle", nullptr, false, false, "2D Circle / Arc Contour", qsz_s); ImGui::SameLine(0.0f, 2.0f);
+                spawn_pal_prim("##qaTri", "Triangle", StudioIconId::PrimTriangle, "triangle", nullptr, false, false, "Triangle Prism", qsz_s); ImGui::SameLine(0.0f, 2.0f);
+                spawn_pal_prim("##qaPol", "Polygon", StudioIconId::PrimPolygon, "polygon", nullptr, false, false, "N-Gon Prism", qsz_s); ImGui::SameLine(0.0f, 2.0f);
+                spawn_pal_prim("##qaChr", "3D Text", StudioIconId::PrimChr, "chr", nullptr, false, false, "3D Text Glyph", qsz_s); ImGui::SameLine(0.0f, 2.0f);
+                spawn_pal_prim("##qaSvg", "SVG Path", StudioIconId::PrimSvg, "svg", nullptr, false, false, "SVG Vector Contour", qsz_s);
             }
             ImGui::Separator();
         }
 
-        // Clean OBJECTS Section
-        ImGui::TextColored(hdr_col, "OBJECTS (%zu)", doc_.objects.size());
+        // Hierarchical OBJECTS Section
+        const uint32_t leaf_total = doc::count_non_folder_objects(doc_);
+        ImGui::TextColored(hdr_col, "OBJECTS (%zu | %u obj)", doc_.objects.size(), leaf_total);
         char filter_buf[128] = {};
         std::snprintf(filter_buf, sizeof(filter_buf), "%s", outliner_filter_.c_str());
         ImGui::SetNextItemWidth(-1.0f);
-        if (ImGui::InputTextWithHint("##Filter", "Search objects...", filter_buf, sizeof(filter_buf))) {
+        if (ImGui::InputTextWithHint("##Filter", "Search objects & folders...", filter_buf, sizeof(filter_buf))) {
             outliner_filter_ = filter_buf;
         }
 
         // Compact Object Action Bar + [...] overflow
-        if (studio_icon_button(atlas, "##ScNewObj", StudioIconId::NewDoc, ImVec2(22.0f, 19.0f), 13.0f, "+Obj")) {
+        if (studio_icon_button(atlas, "##ScNewObj", StudioIconId::NewDoc, ImVec2(20.0f, 19.0f), 12.0f, "+Obj")) {
             uint32_t op_id = 0;
-            sel_.object_id = doc::add_object_with_primitive(
+            const uint32_t nid = doc::add_object_with_primitive(
                 doc_, doc::make_unique_numbered_object_name(doc_, "BoxObj"), "cube", &op_id);
+            select_object(nid, 0u);
             sel_.op_id = op_id;
-            sel_.mirror_x_side = false;
+            sel_.selected_op_ids = {op_id};
             sync_document_to_engine("Add Box Object", true, false);
         }
         if (ImGui::IsItemHovered()) ImGui::SetTooltip("New Box Object");
         ImGui::SameLine(0.0f, 2.0f);
-        if (studio_icon_button(atlas, "##ObjDup", StudioIconId::Duplicate, ImVec2(22.0f, 19.0f), 13.0f, "Dup")) duplicate_selected_object();
+        if (ImGui::SmallButton("+Fld##ObjFld")) {
+            create_folder_from_selection(true);
+        }
+        annotate_ui_item("+Folder", "Create new empty folder in Outliner", "button");
+        if (ImGui::IsItemHovered()) ImGui::SetTooltip("New Folder");
+        ImGui::SameLine(0.0f, 2.0f);
+        if (ImGui::SmallButton("Grp##ObjGrp")) {
+            create_folder_from_selection(false);
+        }
+        annotate_ui_item("Group Selected", "Group selected objects into Folder with centered pivot (Ctrl+G)", "button");
+        if (ImGui::IsItemHovered()) ImGui::SetTooltip("Group Selected into Folder (Ctrl+G)");
+        ImGui::SameLine(0.0f, 2.0f);
+        if (studio_icon_button(atlas, "##ObjDup", StudioIconId::Duplicate, ImVec2(20.0f, 19.0f), 12.0f, "Dup")) duplicate_selected_object();
         if (ImGui::IsItemHovered()) ImGui::SetTooltip("Duplicate Instance (Ctrl+D)");
         ImGui::SameLine(0.0f, 2.0f);
         ImGui::BeginDisabled(cid_users <= 1u);
         if (ImGui::SmallButton("Uniq")) make_selected_unique();
         ImGui::EndDisabled();
         ImGui::SameLine(0.0f, 2.0f);
-        if (studio_icon_button(atlas, "##ObjCp", StudioIconId::CopyAttr, ImVec2(22.0f, 19.0f), 13.0f, "Cp")) {
+        if (studio_icon_button(atlas, "##ObjCp", StudioIconId::CopyAttr, ImVec2(20.0f, 19.0f), 12.0f, "Cp")) {
             focus_scope_ = FocusScope::Objects; copy_selected();
         }
-        if (ImGui::IsItemHovered()) ImGui::SetTooltip("Copy Object (Ctrl+C)");
+        if (ImGui::IsItemHovered()) ImGui::SetTooltip("Copy Selected (Ctrl+C)");
         ImGui::SameLine(0.0f, 2.0f);
         ImGui::BeginDisabled(!clipboard_.has_payload());
-        if (studio_icon_button(atlas, "##ObjPs", StudioIconId::PasteAttr, ImVec2(22.0f, 19.0f), 13.0f, "Ps")) {
+        if (studio_icon_button(atlas, "##ObjPs", StudioIconId::PasteAttr, ImVec2(20.0f, 19.0f), 12.0f, "Ps")) {
             focus_scope_ = FocusScope::Objects; paste_clipboard(false, false);
         }
         ImGui::EndDisabled();
         ImGui::SameLine(0.0f, 2.0f);
-        if (studio_icon_button(atlas, "##ObjDel", StudioIconId::DeleteTrash, ImVec2(22.0f, 19.0f), 13.0f, "Del")) {
+        if (studio_icon_button(atlas, "##ObjDel", StudioIconId::DeleteTrash, ImVec2(20.0f, 19.0f), 12.0f, "Del")) {
             focus_scope_ = FocusScope::Objects; delete_selected();
         }
-        if (ImGui::IsItemHovered()) ImGui::SetTooltip("Delete Object (Del)");
+        if (ImGui::IsItemHovered()) ImGui::SetTooltip("Delete Selected (Del)");
         ImGui::SameLine(0.0f, 2.0f);
-        if (ImGui::Button("...##ObjMore", ImVec2(24.0f, 19.0f))) ImGui::OpenPopup("##ObjMoreMenu");
+        if (ImGui::Button("...##ObjMore", ImVec2(22.0f, 19.0f))) ImGui::OpenPopup("##ObjMoreMenu");
         if (ImGui::BeginPopup("##ObjMoreMenu")) {
             if (ImGui::MenuItem("Rename Selected (F2)", nullptr, false, mut_obj != nullptr)) {
                 renaming_obj_id_ = mut_obj->id;
                 renaming_obj_focus_pending_ = true;
                 std::snprintf(rename_obj_buf_, sizeof(rename_obj_buf_), "%s", mut_obj->name.c_str());
             }
+            if (ImGui::MenuItem("New Folder")) create_folder_from_selection(true);
+            if (ImGui::MenuItem("Group Selected into Folder (Ctrl+G)", nullptr, false, mut_obj != nullptr)) {
+                create_folder_from_selection(false);
+            }
+            if (ImGui::MenuItem("Ungroup Folder (Ctrl+Shift+G)", nullptr, false, mut_obj && mut_obj->is_folder())) {
+                ungroup_selected_folder();
+            }
+            if (ImGui::MenuItem("Center Folder Pivot", nullptr, false, mut_obj && mut_obj->is_folder())) {
+                center_selected_folder_pivot();
+            }
+            ImGui::Separator();
             if (ImGui::MenuItem("Move Up", nullptr, false, mut_obj != nullptr)) {
                 if (doc::move_object(doc_, mut_obj->id, -1)) sync_document_to_engine("Reorder Object", true, false);
             }
@@ -4611,15 +5609,18 @@ void StudioApp::draw_outliner_panel(float body_h) {
                 if (doc::move_object(doc_, mut_obj->id, +1)) sync_document_to_engine("Reorder Object", true, false);
             }
             ImGui::Separator();
-            if (ImGui::MenuItem("Cut Object (Ctrl+X)")) { focus_scope_ = FocusScope::Objects; cut_selected(); }
+            if (ImGui::MenuItem("Cut Selected (Ctrl+X)")) { focus_scope_ = FocusScope::Objects; cut_selected(); }
             if (ImGui::MenuItem("Paste Instance (Ctrl+Shift+V)", nullptr, false, clipboard_.has_payload())) {
                 focus_scope_ = FocusScope::Objects; paste_clipboard(true, false);
             }
             ImGui::EndPopup();
         }
 
-        // 3-Column Adaptive OBJECTS Table (Eye/Lock | Clean Name + Inline Rename | rN/xN Badge)
-        int pending_obj_act = 0; // 1=Copy, 2=Cut, 3=Paste, 4=PasteInst, 5=Dup, 6=Uniq, 7=Del, 8=Rename
+        // Hierarchical 3-Column OBJECTS Table (Eye/Lock | Indented Tree + Collapse + D&D | Meta)
+        int pending_obj_act = 0; // 1=Copy, 2=Cut, 3=Paste, 4=PasteInst, 5=Dup, 6=Uniq, 7=Del, 8=Rename, 9=NewFld, 10=GroupSel, 11=UngroupFld, 12=CenterPivot
+        g_obj_dnd = {};
+        const ImGuiIO& mio = ImGui::GetIO();
+        const auto vis_rows = build_visible_object_rows(doc_, outliner_filter_, collapsed_folder_ids_);
         const float max_obj_h = std::max(100.0f, body_h * 0.56f);
         const float list_h = std::clamp(objects_list_h_, 72.0f, max_obj_h);
         if (ImGui::BeginTable("##ObjectsTbl", 3,
@@ -4627,19 +5628,25 @@ void StudioApp::draw_outliner_panel(float body_h) {
                               ImVec2(0.0f, list_h))) {
             ImGui::TableSetupColumn("##VisLock", ImGuiTableColumnFlags_WidthFixed, 38.0f);
             ImGui::TableSetupColumn("##ObjName", ImGuiTableColumnFlags_WidthStretch, 1.0f);
-            ImGui::TableSetupColumn("##ObjMeta", ImGuiTableColumnFlags_WidthFixed, (avail_w >= 180.0f) ? 44.0f : 0.0f);
+            ImGui::TableSetupColumn("##ObjMeta", ImGuiTableColumnFlags_WidthFixed, (avail_w >= 180.0f) ? 46.0f : 0.0f);
 
-            for (size_t i = 0; i < doc_.objects.size(); ++i) {
-                auto& obj = doc_.objects[i];
-                const std::string disp_name = obj.name.empty() ? ("Object_" + std::to_string(i)) : obj.name;
-                if (!contains_case_insensitive(disp_name, outliner_filter_)) continue;
+            ImDrawList* tdl = ImGui::GetWindowDrawList();
+            for (size_t ri = 0; ri < vis_rows.size(); ++ri) {
+                const auto& row = vis_rows[ri];
+                doc::ObjectNode* obj_ptr = doc::find_object(doc_, row.id);
+                if (!obj_ptr) continue;
+                auto& obj = *obj_ptr;
+                const std::string disp_name = obj.name.empty() ? (obj.is_folder() ? "Folder" : ("Object_" + std::to_string(obj.id))) : obj.name;
 
                 ImGui::PushID(static_cast<int>(obj.id));
                 ImGui::TableNextRow();
                 ImGui::TableSetColumnIndex(0);
+                const ImVec4 vis_tint = obj.visible
+                    ? (row.eff_visible ? ImVec4(0.90f, 0.94f, 0.98f, 1.0f) : ImVec4(0.55f, 0.60f, 0.68f, 1.0f))
+                    : ImVec4(0.42f, 0.45f, 0.50f, 1.0f);
                 if (studio_icon_button(atlas, "##vis", obj.visible ? StudioIconId::EyeOpen : StudioIconId::EyeClosed,
                                        ImVec2(17.0f, 17.0f), 12.0f, obj.visible ? "V" : ".",
-                                       false, ImVec4(), obj.visible ? ImVec4(0.90f, 0.94f, 0.98f, 1.0f) : ImVec4(0.45f, 0.48f, 0.52f, 1.0f))) {
+                                       false, ImVec4(), vis_tint)) {
                     obj.visible = !obj.visible;
                     sync_document_to_engine("Toggle Visible", true, false);
                 }
@@ -4649,22 +5656,40 @@ void StudioApp::draw_outliner_panel(float body_h) {
                     annotate_ui_item(vlbl, "Toggle object visibility", obj.visible ? "toggle_active" : "toggle", obj.visible ? "visible" : "hidden", nullptr, obj.id);
                 }
                 ImGui::SameLine(0.0f, 2.0f);
+                const bool show_lock = obj.locked || row.eff_locked;
                 if (studio_icon_button(atlas, "##lck", StudioIconId::LockClosed,
-                                       ImVec2(17.0f, 17.0f), 11.0f, obj.locked ? "L" : "-",
+                                       ImVec2(17.0f, 17.0f), 11.0f, show_lock ? "L" : "-",
                                        obj.locked, ImVec4(0.68f, 0.35f, 0.18f, 1.0f),
-                                       obj.locked ? ImVec4(1.0f, 0.85f, 0.55f, 1.0f) : ImVec4(0.48f, 0.50f, 0.54f, 1.0f))) {
+                                       show_lock ? ImVec4(1.0f, 0.85f, 0.55f, 1.0f) : ImVec4(0.48f, 0.50f, 0.54f, 1.0f))) {
                     obj.locked = !obj.locked;
                     history_.commit("Toggle Lock", doc_, sel_);
                 }
                 {
                     char llbl[96];
                     std::snprintf(llbl, sizeof(llbl), "Lock: %s", disp_name.c_str());
-                    annotate_ui_item(llbl, "Toggle object viewport pick lock", obj.locked ? "toggle_active" : "toggle", obj.locked ? "locked" : "unlocked", nullptr, obj.id);
+                    annotate_ui_item(llbl, "Toggle object viewport pick lock", show_lock ? "toggle_active" : "toggle", show_lock ? "locked" : "unlocked", nullptr, obj.id);
                 }
 
                 ImGui::TableSetColumnIndex(1);
-                const bool is_sel = (sel_.object_id == obj.id);
-                const uint32_t uses = doc::count_cid_users(doc_, obj.cid);
+                const bool is_active = (sel_.object_id == obj.id);
+                const bool is_multi = std::find(sel_.selected_object_ids.begin(), sel_.selected_object_ids.end(), obj.id) != sel_.selected_object_ids.end();
+                const bool is_sel = is_active || is_multi;
+                const uint32_t uses = obj.is_folder() ? 0u : doc::count_cid_users(doc_, obj.cid);
+
+                const float indent_px = float(row.depth) * 10.0f;
+                if (indent_px > 0.0f) ImGui::Indent(indent_px);
+
+                if (obj.is_folder()) {
+                    const bool collapsed = collapsed_folder_ids_.contains(obj.id);
+                    if (ImGui::SmallButton(collapsed ? ">##fex" : "v##fex")) {
+                        if (collapsed) collapsed_folder_ids_.erase(obj.id);
+                        else collapsed_folder_ids_.insert(obj.id);
+                    }
+                    ImGui::SameLine(0.0f, 2.0f);
+                    studio_icon_badge(atlas, StudioIconId::BrowserDocs, 13.0f, ImVec4(0.95f, 0.78f, 0.38f, 1.0f));
+                    ImGui::SameLine(0.0f, 3.0f);
+                }
+
                 if (renaming_obj_id_ == obj.id) {
                     ImGui::SetNextItemWidth(-1.0f);
                     if (renaming_obj_focus_pending_) {
@@ -4681,11 +5706,12 @@ void StudioApp::draw_outliner_panel(float body_h) {
                     } else if (ImGui::IsKeyPressed(ImGuiKey_Escape)) {
                         renaming_obj_id_ = 0u;
                     }
-                    annotate_ui_item("Rename Object Input", "Type object name and press Enter", "text_input", rename_obj_buf_, nullptr, obj.id);
+                    annotate_ui_item("Rename Object Input", "Type name and press Enter", "text_input", rename_obj_buf_, nullptr, obj.id);
                 } else {
-                    if (ImGui::Selectable(disp_name.c_str(), is_sel, ImGuiSelectableFlags_AllowDoubleClick) ||
-                        ImGui::IsItemClicked(ImGuiMouseButton_Right)) {
-                        select_object(obj.id, 0);
+                    std::string row_lbl = obj.is_folder() ? ("[F] " + disp_name) : disp_name;
+                    row_lbl += "##orow";
+                    if (ImGui::Selectable(row_lbl.c_str(), is_sel, ImGuiSelectableFlags_AllowDoubleClick)) {
+                        select_object_multi(obj.id, mio.KeyShift, mio.KeyCtrl);
                         focus_scope_ = FocusScope::Objects;
                         if (ImGui::IsMouseDoubleClicked(ImGuiMouseButton_Left)) {
                             renaming_obj_id_ = obj.id;
@@ -4693,38 +5719,94 @@ void StudioApp::draw_outliner_panel(float body_h) {
                             std::snprintf(rename_obj_buf_, sizeof(rename_obj_buf_), "%s", obj.name.c_str());
                         }
                     }
+                    if (ImGui::IsItemClicked(ImGuiMouseButton_Right)) {
+                        if (!is_sel) select_object_multi(obj.id, false, false);
+                        focus_scope_ = FocusScope::Objects;
+                    }
                     {
-                        char oval[48];
-                        std::snprintf(oval, sizeof(oval), "cid=%u x%u r%u", obj.cid, uses, obj.res);
-                        annotate_ui_item(disp_name.c_str(), "Object in scene tree (double-click or F2 to rename)",
+                        char oval[64];
+                        if (obj.is_folder()) std::snprintf(oval, sizeof(oval), "folder parent=%u", obj.parent_id);
+                        else std::snprintf(oval, sizeof(oval), "cid=%u x%u r%u", obj.cid, uses, obj.res);
+                        annotate_ui_item(disp_name.c_str(),
+                                         obj.is_folder() ? "Folder group in scene tree" : "Object in scene tree",
                                          is_sel ? "tree_item_selected" : "tree_item", oval, nullptr, obj.id);
                     }
-                    if (is_sel && last_scrolled_obj_id_ != obj.id) {
+                    if (is_active && last_scrolled_obj_id_ != obj.id) {
                         ImGui::SetScrollHereY(0.5f);
                         last_scrolled_obj_id_ = obj.id;
                     }
+                    if (ImGui::BeginDragDropSource(ImGuiDragDropFlags_SourceAllowNullID)) {
+                        const uint32_t drag_id = obj.id;
+                        ImGui::SetDragDropPayload("STUDIO_OBJ_ID", &drag_id, sizeof(drag_id));
+                        ImGui::Text("%s%s", obj.is_folder() ? "[Folder] " : "", disp_name.c_str());
+                        ImGui::EndDragDropSource();
+                    }
+                    if (ImGui::BeginDragDropTarget()) {
+                        const ImVec2 rmin = ImGui::GetItemRectMin();
+                        const ImVec2 rmax = ImGui::GetItemRectMax();
+                        const float rh = std::max(1.0f, rmax.y - rmin.y);
+                        const float frac = std::clamp((mio.MousePos.y - rmin.y) / rh, 0.0f, 1.0f);
+                        int place = 1;
+                        if (obj.is_folder()) {
+                            if (frac < 0.28f) place = -1;
+                            else if (frac <= 0.72f) place = 0;
+                            else place = 1;
+                        } else {
+                            place = (frac < 0.50f) ? -1 : 1;
+                        }
+                        if (const ImGuiPayload* peek = ImGui::GetDragDropPayload();
+                            peek && peek->IsDataType("STUDIO_OBJ_ID")) {
+                            if (place < 0) tdl->AddLine(ImVec2(rmin.x, rmin.y), ImVec2(rmax.x, rmin.y), IM_COL32(80, 210, 255, 255), 2.0f);
+                            else if (place == 0) tdl->AddRect(rmin, rmax, IM_COL32(255, 195, 70, 255), 2.0f, 0, 2.0f);
+                            else tdl->AddLine(ImVec2(rmin.x, rmax.y), ImVec2(rmax.x, rmax.y), IM_COL32(80, 210, 255, 255), 2.0f);
+                        }
+                        if (const ImGuiPayload* pl = ImGui::AcceptDragDropPayload("STUDIO_OBJ_ID")) {
+                            if (pl->Data && pl->DataSize == static_cast<int>(sizeof(uint32_t))) {
+                                g_obj_dnd.drag_id = *static_cast<const uint32_t*>(pl->Data);
+                                g_obj_dnd.target_id = obj.id;
+                                g_obj_dnd.placement = place;
+                            }
+                        }
+                        ImGui::EndDragDropTarget();
+                    }
                     if (ImGui::BeginPopupContextItem("obj_ctx")) {
                         if (ImGui::MenuItem("Rename (F2)")) pending_obj_act = 8;
+                        if (ImGui::MenuItem("New Folder")) pending_obj_act = 9;
+                        if (ImGui::MenuItem("Group Selected into Folder (Ctrl+G)")) pending_obj_act = 10;
+                        if (obj.is_folder() && ImGui::MenuItem("Ungroup Folder (Ctrl+Shift+G)")) pending_obj_act = 11;
+                        if (obj.is_folder() && ImGui::MenuItem("Center Folder Pivot")) pending_obj_act = 12;
                         ImGui::Separator();
-                        if (ImGui::MenuItem("Copy Object (Ctrl+C)")) pending_obj_act = 1;
-                        if (ImGui::MenuItem("Cut Object (Ctrl+X)")) pending_obj_act = 2;
+                        if (ImGui::MenuItem("Copy Selected (Ctrl+C)")) pending_obj_act = 1;
+                        if (ImGui::MenuItem("Cut Selected (Ctrl+X)")) pending_obj_act = 2;
                         if (ImGui::MenuItem("Paste Unique (Ctrl+V)", nullptr, false, clipboard_.has_payload())) pending_obj_act = 3;
                         if (ImGui::MenuItem("Paste Instance (Ctrl+Shift+V)", nullptr, false, clipboard_.has_payload())) pending_obj_act = 4;
-                        if (ImGui::MenuItem("Duplicate Instance (Ctrl+D)")) pending_obj_act = 5;
-                        if (ImGui::MenuItem("Make Unique", nullptr, false, uses > 1u)) pending_obj_act = 6;
+                        if (ImGui::MenuItem("Duplicate (Ctrl+D)")) pending_obj_act = 5;
+                        if (!obj.is_folder() && ImGui::MenuItem("Make Unique", nullptr, false, uses > 1u)) pending_obj_act = 6;
                         ImGui::Separator();
-                        if (ImGui::MenuItem("Delete Object (Del)", nullptr, false, doc_.objects.size() > 1u)) pending_obj_act = 7;
+                        if (ImGui::MenuItem("Delete (Del)", nullptr, false, leaf_total > (obj.is_folder() ? 0u : 1u))) pending_obj_act = 7;
                         ImGui::EndPopup();
                     }
                     if (ImGui::IsItemHovered()) {
-                        ImGui::SetTooltip("%s\nid=%u | cid=%u (users=%u) | Res=%u\nDouble-click or F2 to rename",
-                                          disp_name.c_str(), obj.id, obj.cid, uses, obj.res);
+                        if (obj.is_folder()) {
+                            ImGui::SetTooltip("Folder: %s (id=%u)\nPivot: (%.1f, %.1f, %.1f) | Shift/Ctrl multi-select | Drop inside to parent",
+                                              disp_name.c_str(), obj.id, obj.transform.t[0], obj.transform.t[1], obj.transform.t[2]);
+                        } else {
+                            ImGui::SetTooltip("%s\nid=%u | cid=%u (users=%u) | Res=%u\nShift/Ctrl multi-select | Drag Before/Into folder/After",
+                                              disp_name.c_str(), obj.id, obj.cid, uses, obj.res);
+                        }
                     }
                 }
+                if (indent_px > 0.0f) ImGui::Unindent(indent_px);
 
                 if (avail_w >= 180.0f) {
                     ImGui::TableSetColumnIndex(2);
-                    if (uses > 1u) {
+                    if (obj.is_folder()) {
+                        uint32_t ch_cnt = 0u;
+                        for (const auto& cand : doc_.objects) {
+                            if (cand.parent_id == obj.id) ++ch_cnt;
+                        }
+                        ImGui::TextColored(ImVec4(0.95f, 0.78f, 0.38f, 1.0f), "F(%u)", ch_cnt);
+                    } else if (uses > 1u) {
                         ImGui::TextColored(amber_act, "x%u r%u", uses, obj.res);
                     } else {
                         ImGui::TextDisabled("r%u", obj.res);
@@ -4733,6 +5815,29 @@ void StudioApp::draw_outliner_panel(float body_h) {
                 ImGui::PopID();
             }
             ImGui::EndTable();
+        }
+
+        if (g_obj_dnd.drag_id != 0u && g_obj_dnd.target_id != 0u && g_obj_dnd.drag_id != g_obj_dnd.target_id) {
+            std::vector<uint32_t> move_ids;
+            const bool drag_in_sel = std::find(sel_.selected_object_ids.begin(), sel_.selected_object_ids.end(), g_obj_dnd.drag_id) != sel_.selected_object_ids.end();
+            if (drag_in_sel && sel_.selected_object_ids.size() > 1u) {
+                move_ids = doc::filter_object_selection_roots(doc_, sel_.selected_object_ids);
+            } else {
+                move_ids.push_back(g_obj_dnd.drag_id);
+            }
+            bool any_moved = false;
+            if (g_obj_dnd.placement > 0) std::reverse(move_ids.begin(), move_ids.end());
+            for (uint32_t mid : move_ids) {
+                if (doc::reorder_object_relative(doc_, mid, g_obj_dnd.target_id, g_obj_dnd.placement, true)) {
+                    any_moved = true;
+                }
+            }
+            if (any_moved) {
+                ensure_valid_selection();
+                sync_document_to_engine("Reorder / Reparent Object", true, false);
+            } else {
+                last_status_ = "Invalid folder drop (cycle prevented)";
+            }
         }
 
         if (pending_obj_act != 0) {
@@ -4748,7 +5853,10 @@ void StudioApp::draw_outliner_panel(float body_h) {
                 renaming_obj_id_ = mut_obj->id;
                 renaming_obj_focus_pending_ = true;
                 std::snprintf(rename_obj_buf_, sizeof(rename_obj_buf_), "%s", mut_obj->name.c_str());
-            }
+            } else if (pending_obj_act == 9) create_folder_from_selection(true);
+            else if (pending_obj_act == 10) create_folder_from_selection(false);
+            else if (pending_obj_act == 11) ungroup_selected_folder();
+            else if (pending_obj_act == 12) center_selected_folder_pivot();
         }
 
         ImGui::InvisibleButton("##ObjStackSplit", ImVec2(-1.0f, 7.0f));
@@ -4872,10 +5980,11 @@ void StudioApp::draw_outliner_panel(float body_h) {
         }
         if (studio_icon_button(atlas, "##AddNewObj", StudioIconId::NewDoc, ImVec2(bw, btn_h), 14.0f, "+Obj")) {
             uint32_t op_id = 0;
-            sel_.object_id = doc::add_object_with_primitive(
+            const uint32_t nid = doc::add_object_with_primitive(
                 doc_, doc::make_unique_numbered_object_name(doc_, "BoxObj"), "cube", &op_id);
+            select_object(nid, 0u);
             sel_.op_id = op_id;
-            sel_.mirror_x_side = false;
+            sel_.selected_op_ids = {op_id};
             sync_document_to_engine("Add Box Object", true, false);
         }
         if (cols > 1) ImGui::SameLine(0.0f, sp);
@@ -4893,6 +6002,8 @@ void StudioApp::draw_outliner_panel(float body_h) {
                 } else {
                     sel_.object_id = doc::add_object_with_primitive(
                         doc_, doc::make_unique_numbered_object_name(doc_, "TubeObj"), "tube", &nid);
+                    sel_.selected_object_ids = {sel_.object_id};
+                    obj_sel_anchor_id_ = sel_.object_id;
                     grp = doc::find_group_by_cid(doc_, doc::find_object(doc_, sel_.object_id)->cid);
                 }
                 if (grp) {
@@ -4902,8 +6013,12 @@ void StudioApp::draw_outliner_panel(float body_h) {
                     }
                 }
                 sel_.op_id = nid;
+                sel_.selected_op_ids = {nid};
+                op_sel_anchor_id_ = nid;
+                if (sel_.selected_object_ids.empty() && sel_.object_id != 0u) sel_.selected_object_ids = {sel_.object_id};
                 sel_.shape_mode = true;
-                sel_.curve_point_idx = 0;
+                sel_.curve_point_idx = -1;
+                sel_.bpoly_vert_idx = -1;
                 sync_document_to_engine(std::string("Add ") + lbl, true, false);
             }
         };
@@ -4918,10 +6033,23 @@ void StudioApp::draw_outliner_panel(float body_h) {
         if (ImGui::Button("ProfEd (Grid)...", ImVec2(-1.0f, 22.0f))) {
             set_profile_editor_open(true, 0);
         }
+        ImGui::EndChild();
 
+        if (pin_stack_in_tabs_ && body_h >= 460.0f) {
+            ImGui::Separator();
+            draw_shared_target_stack(0.0f);
+        }
+    } else if (left_tab_ == LeftPanelTab::Rig) {
+        const float top_rh = (pin_stack_in_tabs_ && body_h >= 460.0f) ? (body_h * 0.62f) : 0.0f;
+        ImGui::BeginChild("##RigWorkspaceTop", ImVec2(0.0f, top_rh), false);
+        const float raw = std::max(100.0f, ImGui::GetContentRegionAvail().x);
+        const int rcols = (raw >= 190.0f) ? 2 : 1;
+        const float rbw = (raw - float(rcols - 1) * sp) / float(rcols);
+        ImGui::TextColored(hdr_col, "Creature & Rig Generator");
+        ImGui::SameLine();
+        ImGui::Checkbox("Stack##RigPin", &pin_stack_in_tabs_);
         ImGui::Separator();
-        const ImGuiTreeNodeFlags rig_flags = force_creature_header_open_ ? ImGuiTreeNodeFlags_DefaultOpen : 0;
-        if (ImGui::CollapsingHeader("Creature & Rig Generator", rig_flags)) {
+        {
             static const char* tmpl_names[] = {"MechGibbon", "Human", "Quadruped", "Spider", "Octopus", "Snake"};
             ImGui::SetNextItemWidth(-1.0f);
             ImGui::Combo("##Tmpl", &creature_tmpl_idx_, tmpl_names, 6);
@@ -4937,7 +6065,7 @@ void StudioApp::draw_outliner_panel(float body_h) {
             if (ImGui::Button("Build from Prompt", ImVec2(-1.0f, 0.0f))) {
                 build_creature_from_text(creature_prompt_);
             }
-            if (ImGui::Button("Load Rig .json", ImVec2(bw, 0.0f))) {
+            if (ImGui::Button("Load Rig .json", ImVec2(rbw, 0.0f))) {
                 if (os_dialogs_disabled_) {
                     trigger_path_modal(StudioPathAction::OpenRigJson, "Load Creature Rig .json", ".work/creature.json");
                 } else {
@@ -4947,8 +6075,8 @@ void StudioApp::draw_outliner_panel(float body_h) {
                     }
                 }
             }
-            if (cols > 1) ImGui::SameLine(0.0f, sp);
-            if (ImGui::Button("Save Rig .json", ImVec2(bw, 0.0f))) {
+            if (rcols > 1) ImGui::SameLine(0.0f, sp);
+            if (ImGui::Button("Save Rig .json", ImVec2(rbw, 0.0f))) {
                 if (os_dialogs_disabled_) {
                     trigger_path_modal(StudioPathAction::SaveRigJson, "Save Creature Rig .json", ".work/creature.json");
                 } else {
@@ -5013,6 +6141,9 @@ void StudioApp::draw_outliner_panel(float body_h) {
                     if (ImGui::IsItemActivated()) history_.begin_drag("Pose Bone " + sel_node->id, doc_, sel_);
                     if (ImGui::IsItemDeactivatedAfterEdit()) history_.commit_drag(doc_, sel_);
                 }
+            } else {
+                ImGui::Spacing();
+                ImGui::TextDisabled("Generate a rigged creature template or prompt above to pose bones.");
             }
         }
         ImGui::EndChild();
@@ -5751,12 +6882,22 @@ void StudioApp::draw_tube_profile_quick_controls(doc::CsgOpNode& op) {
 
         prop_row_label("Structure");
         int smode = static_cast<int>(op.tube_struct_mode);
-        const char* smode_items[] = {"Solid / Ribbed", "Coil Spring", "Wire Bundle"};
-        if (ImGui::Combo("##TubeStruct", &smode, smode_items, 3)) {
-            op.tube_struct_mode = static_cast<doc::TubeStructMode>(std::clamp(smode, 0, 2));
+        const char* smode_items[] = {"Solid / Ribbed", "Coil Spring", "Wire Bundle", "Loft (3D Sections)"};
+        if (ImGui::Combo("##TubeStruct", &smode, smode_items, 4)) {
+            op.tube_struct_mode = static_cast<doc::TubeStructMode>(std::clamp(smode, 0, 3));
+            if (op.tube_struct_mode == doc::TubeStructMode::Loft && op.tube_loft_stations.size() < 2u) {
+                doc::ensure_default_loft_stations(op);
+            }
+            if (op.tube_struct_mode != doc::TubeStructMode::Loft) {
+                sel_.loft_station_idx = -1;
+                sel_.loft_vert_idx = -1;
+                if (sel_.tube_sub_mode == doc::CurveEditSubMode::Sections) {
+                    sel_.tube_sub_mode = doc::CurveEditSubMode::Whole;
+                }
+            }
             sync_document_to_engine("Tube Structure", true, false);
         }
-        annotate_ui_item("Tube Structure", "Solid, Coil Spring or Wire Bundle", "combo", smode_items[std::clamp(smode, 0, 2)]);
+        annotate_ui_item("Tube Structure", "Solid, Coil Spring, Wire Bundle or Loft 3D Sections", "combo", smode_items[std::clamp(smode, 0, 3)]);
 
         if (op.tube_struct_mode == doc::TubeStructMode::CoilSpring) {
             prop_row_label("Pitch / Wire");
@@ -5822,6 +6963,213 @@ void StudioApp::draw_tube_profile_quick_controls(doc::CsgOpNode& op) {
         }
         ImGui::EndTable();
     }
+    if (op.tube_struct_mode == doc::TubeStructMode::Loft) {
+        if (op.tube_loft_stations.size() < 2u) doc::ensure_default_loft_stations(op);
+        ImGui::Separator();
+        ImGui::TextColored(ImVec4(0.98f, 0.78f, 0.34f, 1.0f),
+                           "Loft 3D Sections (%zu / %u)",
+                           op.tube_loft_stations.size(),
+                           doc::kMaxLoftStations);
+        const float sw3 = std::max(44.0f, (ImGui::GetContentRegionAvail().x - 8.0f) / 3.0f);
+        auto draw_sub_btn = [&](const char* lbl, const char* id, doc::CurveEditSubMode m) {
+            const bool active = (sel_.tube_sub_mode == m);
+            if (active) ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.86f, 0.45f, 0.14f, 1.0f));
+            if (ImGui::Button(id, ImVec2(sw3, 21.0f))) set_tube_sub_mode(m);
+            if (active) ImGui::PopStyleColor();
+            annotate_ui_item(lbl, lbl, active ? "toggle_active" : "button");
+        };
+        draw_sub_btn("Loft Whole", "Whole##loftw", doc::CurveEditSubMode::Whole);
+        ImGui::SameLine(0.0f, 4.0f);
+        draw_sub_btn("Loft Spine", "Spine##lofts", doc::CurveEditSubMode::Spine);
+        ImGui::SameLine(0.0f, 4.0f);
+        draw_sub_btn("Loft Sections", "Sections##loftsec", doc::CurveEditSubMode::Sections);
+
+        const bool can_add_st = op.tube_loft_stations.size() < doc::kMaxLoftStations;
+        if (!can_add_st) ImGui::BeginDisabled();
+        if (ImGui::SmallButton("+Section##loftadd")) {
+            float u_ins = 0.5f;
+            if (sel_.loft_station_idx >= 0 &&
+                static_cast<size_t>(sel_.loft_station_idx + 1) < op.tube_loft_stations.size()) {
+                u_ins = 0.5f * (op.tube_loft_stations[static_cast<size_t>(sel_.loft_station_idx)].u +
+                                op.tube_loft_stations[static_cast<size_t>(sel_.loft_station_idx) + 1u].u);
+            } else if (op.tube_loft_stations.size() >= 2u) {
+                float best_gap = -1.0f;
+                for (size_t i = 0u; i + 1u < op.tube_loft_stations.size(); ++i) {
+                    const float g = op.tube_loft_stations[i + 1u].u - op.tube_loft_stations[i].u;
+                    if (g > best_gap) {
+                        best_gap = g;
+                        u_ins = 0.5f * (op.tube_loft_stations[i].u + op.tube_loft_stations[i + 1u].u);
+                    }
+                }
+            }
+            const int32_t new_st = doc::insert_loft_station_sorted(op, u_ins);
+            if (new_st >= 0) {
+                sel_.tube_sub_mode = doc::CurveEditSubMode::Sections;
+                sel_.curve_point_idx = -1;
+                sel_.loft_station_idx = new_st;
+                sel_.loft_vert_idx = -1;
+                sync_document_to_engine("Add Loft Section", true, false);
+            }
+        }
+        annotate_ui_item("+Section", "Insert interpolated loft station", "button");
+        if (!can_add_st) ImGui::EndDisabled();
+        ImGui::SameLine();
+        const bool can_del_st = (op.tube_loft_stations.size() > 2u && sel_.loft_station_idx >= 0);
+        if (!can_del_st) ImGui::BeginDisabled();
+        if (ImGui::SmallButton("-Section##loftdel")) {
+            op.tube_loft_stations.erase(op.tube_loft_stations.begin() + sel_.loft_station_idx);
+            sel_.loft_station_idx = std::clamp(
+                sel_.loft_station_idx, 0, static_cast<int32_t>(op.tube_loft_stations.size()) - 1);
+            sel_.loft_vert_idx = -1;
+            sync_document_to_engine("Delete Loft Section", true, false);
+        }
+        annotate_ui_item("-Section", "Delete selected loft station", "button");
+        if (!can_del_st) ImGui::EndDisabled();
+
+        for (size_t k = 0; k < op.tube_loft_stations.size(); ++k) {
+            if (k > 0 && (k % 3u) != 0u) ImGui::SameLine(0.0f, 3.0f);
+            char sb[32]{};
+            std::snprintf(sb, sizeof(sb), "S%zu %.2f", k, op.tube_loft_stations[k].u);
+            const bool is_cur = (static_cast<int32_t>(k) == sel_.loft_station_idx);
+            if (is_cur) ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.86f, 0.45f, 0.14f, 1.0f));
+            if (ImGui::SmallButton(sb)) {
+                set_selected_loft_station(static_cast<int32_t>(k));
+            }
+            if (is_cur) ImGui::PopStyleColor();
+        }
+
+        if (sel_.loft_station_idx >= 0 &&
+            static_cast<size_t>(sel_.loft_station_idx) < op.tube_loft_stations.size()) {
+            auto& st = op.tube_loft_stations[static_cast<size_t>(sel_.loft_station_idx)];
+            if (begin_prop_table("##LoftStProps")) {
+                prop_row_label("Pos u");
+                tube_drag("Loft Pos u", ImGui::SliderFloat("##LoftU", &st.u, 0.0f, 1.0f, "%.3f"));
+                if (ImGui::IsItemDeactivatedAfterEdit()) {
+                    doc::normalize_loft_stations(op, &sel_.loft_station_idx);
+                    sync_document_to_engine("Move Loft Station", false, false);
+                }
+
+                prop_row_label("Scale X / Y");
+                const float cw = std::max(34.0f, (ImGui::GetContentRegionAvail().x - 4.0f) * 0.5f);
+                ImGui::SetNextItemWidth(cw);
+                const bool sxc = ImGui::DragFloat("##LoftSX", &st.scale_x, 0.02f, 0.05f, 10.0f, "X:%.2f");
+                if (sxc) st.scale_x = std::clamp(st.scale_x, 0.05f, 10.0f);
+                tube_drag("Loft Scale X", sxc);
+                ImGui::SameLine(0.0f, 4.0f);
+                ImGui::SetNextItemWidth(cw);
+                const bool syc = ImGui::DragFloat("##LoftSY", &st.scale_y, 0.02f, 0.05f, 10.0f, "Y:%.2f");
+                if (syc) st.scale_y = std::clamp(st.scale_y, 0.05f, 10.0f);
+                tube_drag("Loft Scale Y", syc);
+
+                prop_row_label("Roll (deg)");
+                float roll_deg = st.roll_rad * (180.0f / 3.14159265f);
+                const bool rch = ImGui::SliderFloat("##LoftRoll", &roll_deg, -180.0f, 180.0f, "%.1f");
+                if (rch) st.roll_rad = roll_deg * (3.14159265f / 180.0f);
+                tube_drag("Loft Roll", rch);
+
+                prop_row_label("Corner Rnd");
+                tube_drag("Loft Round", ImGui::SliderFloat("##LoftRnd", &st.round_v, 0.0f, 1.0f, "%.2f"));
+                ImGui::EndTable();
+            }
+
+            auto stamp_shape = [&](const char* lbl, std::vector<std::array<float, 3>> shape) {
+                st.verts = std::move(shape);
+                sel_.loft_vert_idx = -1;
+                sync_document_to_engine(lbl, true, false);
+            };
+            if (ImGui::SmallButton("Circle##ls")) {
+                std::vector<std::array<float, 3>> v;
+                for (int i = 0; i < 8; ++i) {
+                    const float a = (6.28318530718f * float(i)) / 8.0f;
+                    v.push_back({std::cos(a), std::sin(a), 0.18f});
+                }
+                stamp_shape("Loft Shape Circle", std::move(v));
+            }
+            ImGui::SameLine(0.0f, 3.0f);
+            if (ImGui::SmallButton("Square##ls")) {
+                stamp_shape("Loft Shape Square", {
+                    {-1.0f, -1.0f, 0.15f}, {1.0f, -1.0f, 0.15f}, {1.0f, 1.0f, 0.15f}, {-1.0f, 1.0f, 0.15f}
+                });
+            }
+            ImGui::SameLine(0.0f, 3.0f);
+            if (ImGui::SmallButton("Hex##ls")) {
+                std::vector<std::array<float, 3>> v;
+                for (int i = 0; i < 6; ++i) {
+                    const float a = (6.28318530718f * float(i)) / 6.0f;
+                    v.push_back({std::cos(a), std::sin(a), 0.08f});
+                }
+                stamp_shape("Loft Shape Hex", std::move(v));
+            }
+            ImGui::SameLine(0.0f, 3.0f);
+            if (ImGui::SmallButton("Airfoil##ls")) {
+                stamp_shape("Loft Shape Airfoil", {
+                    {1.15f, 0.0f, 0.06f}, {0.35f, 0.48f, 0.12f}, {-0.65f, 0.42f, 0.16f},
+                    {-1.05f, 0.0f, 0.25f}, {-0.65f, -0.32f, 0.16f}, {0.35f, -0.22f, 0.12f}
+                });
+            }
+
+            if (ImGui::SmallButton("Ring Pivot##lring")) {
+                sel_.loft_vert_idx = -1;
+                camera_dirty_ = true;
+            }
+            ImGui::SameLine(0.0f, 4.0f);
+            if (st.verts.size() >= doc::kMaxLoftVerts) ImGui::BeginDisabled();
+            if (ImGui::SmallButton("+Vert##laddv")) {
+                const size_t n = st.verts.size();
+                const size_t i0 = (sel_.loft_vert_idx >= 0 && static_cast<size_t>(sel_.loft_vert_idx) < n)
+                                    ? static_cast<size_t>(sel_.loft_vert_idx)
+                                    : (n > 0u ? n - 1u : 0u);
+                const size_t i1 = (i0 + 1u) % std::max<size_t>(n, 1u);
+                if (n >= 3u) {
+                    const auto& a = st.verts[i0];
+                    const auto& b = st.verts[i1];
+                    st.verts.insert(st.verts.begin() + static_cast<ptrdiff_t>(i0 + 1u),
+                                    {0.5f * (a[0] + b[0]), 0.5f * (a[1] + b[1]), 0.5f * (a[2] + b[2])});
+                    sel_.loft_vert_idx = static_cast<int32_t>(i0 + 1u);
+                    sync_document_to_engine("Add Loft Vertex", true, false);
+                }
+            }
+            if (st.verts.size() >= doc::kMaxLoftVerts) ImGui::EndDisabled();
+            ImGui::SameLine(0.0f, 4.0f);
+            const bool can_dv = (st.verts.size() > 3u && sel_.loft_vert_idx >= 0 &&
+                                 static_cast<size_t>(sel_.loft_vert_idx) < st.verts.size());
+            if (!can_dv) ImGui::BeginDisabled();
+            if (ImGui::SmallButton("-Vert##ldelv")) {
+                st.verts.erase(st.verts.begin() + sel_.loft_vert_idx);
+                sel_.loft_vert_idx = std::clamp(
+                    sel_.loft_vert_idx, 0, static_cast<int32_t>(st.verts.size()) - 1);
+                sync_document_to_engine("Delete Loft Vertex", true, false);
+            }
+            if (!can_dv) ImGui::EndDisabled();
+
+            for (size_t vi = 0; vi < st.verts.size(); ++vi) {
+                if (vi > 0 && (vi % 5u) != 0u) ImGui::SameLine(0.0f, 3.0f);
+                char vb[16]{};
+                std::snprintf(vb, sizeof(vb), "v%zu##lv", vi);
+                const bool vc = (static_cast<int32_t>(vi) == sel_.loft_vert_idx);
+                if (vc) ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.30f, 0.56f, 0.99f, 1.0f));
+                if (ImGui::SmallButton(vb)) {
+                    sel_.loft_vert_idx = static_cast<int32_t>(vi);
+                    camera_dirty_ = true;
+                }
+                if (vc) ImGui::PopStyleColor();
+            }
+
+            if (sel_.loft_vert_idx >= 0 &&
+                static_cast<size_t>(sel_.loft_vert_idx) < st.verts.size()) {
+                auto& lv = st.verts[static_cast<size_t>(sel_.loft_vert_idx)];
+                const float cw3 = std::max(34.0f, (ImGui::GetContentRegionAvail().x - 8.0f) / 3.0f);
+                ImGui::SetNextItemWidth(cw3);
+                tube_drag("Loft Vert X", ImGui::DragFloat("##lvx", &lv[0], 0.02f, -6.0f, 6.0f, "X:%.2f"));
+                ImGui::SameLine(0.0f, 4.0f);
+                ImGui::SetNextItemWidth(cw3);
+                tube_drag("Loft Vert Y", ImGui::DragFloat("##lvy", &lv[1], 0.02f, -6.0f, 6.0f, "Y:%.2f"));
+                ImGui::SameLine(0.0f, 4.0f);
+                ImGui::SetNextItemWidth(cw3);
+                tube_drag("Loft Vert Fillet", ImGui::DragFloat("##lvr", &lv[2], 0.01f, 0.0f, 0.45f, "R:%.2f"));
+            }
+        }
+    }
     ImGui::PopID();
 }
 
@@ -5857,6 +7205,8 @@ void StudioApp::draw_profile_editor_window() {
                 doc::apply_tube_preset(*created, 1);
                 sel_.shape_mode = true;
                 sel_.op_id = new_id;
+                sel_.selected_op_ids = {new_id};
+                op_sel_anchor_id_ = new_id;
             }
             history_.commit_drag(doc_, sel_);
             camera_dirty_ = true;
@@ -6275,13 +7625,34 @@ void StudioApp::draw_profile_editor_window() {
             if (!tab_req_0) profile_editor_tab_ = 1;
 
             int smode = static_cast<int>(op->tube_struct_mode);
-            const char* smodes[] = {"Solid / Ribbed", "Coil Spring", "Wire Bundle"};
+            const char* smodes[] = {"Solid / Ribbed", "Coil Spring", "Wire Bundle", "Loft (3D Sections)"};
             ImGui::SetNextItemWidth(180.0f);
-            if (ImGui::Combo("Structure##SegEd", &smode, smodes, 3)) {
+            if (ImGui::Combo("Structure##SegEd", &smode, smodes, 4)) {
                 history_.begin_drag("Structure Mode", doc_, sel_);
-                op->tube_struct_mode = static_cast<doc::TubeStructMode>(std::clamp(smode, 0, 2));
+                op->tube_struct_mode = static_cast<doc::TubeStructMode>(std::clamp(smode, 0, 3));
+                if (op->tube_struct_mode == doc::TubeStructMode::Loft && op->tube_loft_stations.size() < 2u) {
+                    doc::ensure_default_loft_stations(*op);
+                }
                 history_.commit_drag(doc_, sel_);
                 camera_dirty_ = true;
+            }
+            if (op->tube_struct_mode == doc::TubeStructMode::Loft) {
+                ImGui::SameLine();
+                if (ImGui::Button("Edit Sections in Viewport##EdLoftSec")) {
+                    set_shape_mode(true);
+                    set_tube_sub_mode(doc::CurveEditSubMode::Sections);
+                }
+                ImGui::SameLine();
+                if (ImGui::Button("+Section##EdLoftAdd")) {
+                    const int32_t ns = doc::insert_loft_station_sorted(*op, 0.5f);
+                    if (ns >= 0) {
+                        set_shape_mode(true);
+                        sel_.tube_sub_mode = doc::CurveEditSubMode::Sections;
+                        sel_.loft_station_idx = ns;
+                        sel_.loft_vert_idx = -1;
+                        sync_document_to_engine("Add Loft Section", true, false);
+                    }
+                }
             }
 
             if (op->tube_struct_mode == doc::TubeStructMode::Solid) {
@@ -6658,6 +8029,22 @@ void StudioApp::draw_curve_inspector(doc::CsgOpNode& op) {
         ImGui::TreePop();
     }
 
+    if (op.tube_struct_mode == doc::TubeStructMode::Loft) {
+        const float sw3 = std::max(44.0f, (ImGui::GetContentRegionAvail().x - 8.0f) / 3.0f);
+        auto draw_sub = [&](const char* lbl, const char* id, doc::CurveEditSubMode m) {
+            const bool active = (sel_.tube_sub_mode == m);
+            if (active) ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.86f, 0.45f, 0.14f, 1.0f));
+            if (ImGui::Button(id, ImVec2(sw3, 20.0f))) set_tube_sub_mode(m);
+            if (active) ImGui::PopStyleColor();
+            annotate_ui_item(lbl, lbl, active ? "toggle_active" : "button");
+        };
+        draw_sub("Whole SubMode", "Whole##cp_w", doc::CurveEditSubMode::Whole);
+        ImGui::SameLine(0.0f, 4.0f);
+        draw_sub("Spine SubMode", "Spine##cp_sp", doc::CurveEditSubMode::Spine);
+        ImGui::SameLine(0.0f, 4.0f);
+        draw_sub("Sections SubMode", "Sections##cp_sc", doc::CurveEditSubMode::Sections);
+    }
+
     if (ImGui::TreeNodeEx("Control Points##tubepts", ImGuiTreeNodeFlags_DefaultOpen)) {
         const bool can_add = op.curve_points.size() < doc::kMaxCurvePoints;
         if (!can_add) ImGui::BeginDisabled();
@@ -6694,7 +8081,17 @@ void StudioApp::draw_curve_inspector(doc::CsgOpNode& op) {
         }
         if (!can_del) ImGui::EndDisabled();
         ImGui::SameLine();
-        ImGui::TextDisabled("Ctrl+Click:Ins | Del");
+        {
+            const bool whole_cur = (sel_.curve_point_idx < 0);
+            if (whole_cur) ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.851f, 0.498f, 0.141f, 1.0f));
+            if (ImGui::SmallButton("Whole Op##curvewhole")) {
+                sel_.curve_point_idx = -1;
+                camera_dirty_ = true;
+            }
+            if (whole_cur) ImGui::PopStyleColor();
+            annotate_ui_item("Whole Curve Op", "Select Whole Op gizmo (-1)", whole_cur ? "toggle_active" : "button");
+        }
+        ImGui::TextDisabled("Ctrl+Click:Ext(#0/#last)/Ins | Del");
 
         const float row_aw = std::max(100.0f, ImGui::GetContentRegionAvail().x);
         const float r_w = 46.0f;
@@ -6801,6 +8198,126 @@ void StudioApp::draw_curve_inspector(doc::CsgOpNode& op) {
     }
 }
 
+bool StudioApp::is_unselected_overlay_point_hovered(const sdf_engine::CameraView& cam_view,
+                                                      const StudioViewportRect& vp,
+                                                      ImVec2 mouse_pos) const noexcept {
+    if (!sel_.shape_mode || sel_.object_id == 0u || sel_.op_id == 0u ||
+        pen_machine_.config().enabled || sel_.selected_op_ids.size() > 1u) {
+        return false;
+    }
+    const auto* obj = doc::find_object(doc_, sel_.object_id);
+    const auto* grp = (obj && !obj->is_folder()) ? doc::find_group_by_cid(doc_, obj->cid) : nullptr;
+    const auto* op = grp ? doc::find_op_recursive(grp->ops, sel_.op_id) : nullptr;
+    if (!op) return false;
+    const uint8_t mmask = op->has_m_flag
+                              ? static_cast<uint8_t>(sel_.mirror_copy_mask & static_cast<uint8_t>(op->m_flag & 7))
+                              : 0u;
+    auto to_world = [&](const std::array<float, 3>& lp) -> std::array<float, 3> {
+        std::array<float, 3> wp{};
+        if (op_local_to_world_point(doc_, sel_.object_id, op->id, lp, wp, mmask)) return wp;
+        return {0.0f, 0.0f, 0.0f};
+    };
+
+    if (doc::is_curve_op_type(op->type) && op->tube_struct_mode == doc::TubeStructMode::Loft) {
+        if (sel_.tube_sub_mode == doc::CurveEditSubMode::Sections) {
+            for (size_t k = 0; k < op->tube_loft_stations.size(); ++k) {
+                const auto& st = op->tube_loft_stations[k];
+                doc::EvaluatedTubeWorldFrame wf{};
+                if (!doc::evaluate_tube_loft_station_world_frame(doc_, sel_.object_id, *op, st.u, st.roll_rad, wf) || !wf.valid) continue;
+                if (static_cast<int32_t>(k) == sel_.loft_station_idx) {
+                    const float rx = std::max(0.05f, wf.radius_mm * st.scale_x);
+                    const float ry = std::max(0.05f, wf.radius_mm * st.scale_y);
+                    for (size_t vi = 0; vi < st.verts.size(); ++vi) {
+                        if (static_cast<int32_t>(vi) == sel_.loft_vert_idx) continue;
+                        const auto& vpt = st.verts[vi];
+                        const std::array<float, 3> wp{
+                            wf.pos_world[0] + wf.normal_world[0] * (vpt[0] * rx) + wf.binormal_world[0] * (vpt[1] * ry),
+                            wf.pos_world[1] + wf.normal_world[1] * (vpt[0] * rx) + wf.binormal_world[1] * (vpt[1] * ry),
+                            wf.pos_world[2] + wf.normal_world[2] * (vpt[0] * rx) + wf.binormal_world[2] * (vpt[1] * ry),
+                        };
+                        ImVec2 sc{};
+                        if (project_world_to_screen(cam_view, vp, wp, sc) &&
+                            std::hypot(mouse_pos.x - sc.x, mouse_pos.y - sc.y) <= 11.0f) {
+                            return true;
+                        }
+                    }
+                } else {
+                    ImVec2 sc{};
+                    if (project_world_to_screen(cam_view, vp, wf.pos_world, sc) &&
+                        std::hypot(mouse_pos.x - sc.x, mouse_pos.y - sc.y) <= 11.0f) {
+                        return true;
+                    }
+                }
+            }
+            return false;
+        }
+        for (size_t k = 0; k < op->tube_loft_stations.size(); ++k) {
+            const auto& st = op->tube_loft_stations[k];
+            doc::EvaluatedTubeWorldFrame wf{};
+            if (!doc::evaluate_tube_loft_station_world_frame(doc_, sel_.object_id, *op, st.u, st.roll_rad, wf) || !wf.valid) continue;
+            const std::array<float, 3> rim_w{
+                wf.pos_world[0] + wf.normal_world[0] * (wf.radius_mm * st.scale_x),
+                wf.pos_world[1] + wf.normal_world[1] * (wf.radius_mm * st.scale_x),
+                wf.pos_world[2] + wf.normal_world[2] * (wf.radius_mm * st.scale_x),
+            };
+            ImVec2 sc{};
+            if (project_world_to_screen(cam_view, vp, rim_w, sc) &&
+                std::hypot(mouse_pos.x - sc.x, mouse_pos.y - sc.y) <= 10.0f) {
+                return true;
+            }
+        }
+    }
+    if (doc::is_curve_op_type(op->type) && !op->curve_points.empty()) {
+        const float z0_2d = op->curve_points[0].pos[2];
+        for (size_t i = 0; i < op->curve_points.size(); ++i) {
+            if (static_cast<int32_t>(i) == sel_.curve_point_idx) continue;
+            const auto& cp = op->curve_points[i];
+            const std::array<float, 3> lp{cp.pos[0], cp.pos[1], op->curve_is_3d ? cp.pos[2] : z0_2d};
+            ImVec2 sc{};
+            if (project_world_to_screen(cam_view, vp, to_world(lp), sc) &&
+                std::hypot(mouse_pos.x - sc.x, mouse_pos.y - sc.y) <= 10.5f) {
+                return true;
+            }
+        }
+    } else if (op->type == "bpoly") {
+        const auto verts = parse_bpoly_ui(*op);
+        for (size_t i = 0; i < verts.size(); ++i) {
+            if (static_cast<int32_t>(i) == sel_.bpoly_vert_idx) {
+                const size_t npts = verts.size();
+                if (!verts[i].smooth && npts >= 3u) {
+                    const auto& A = verts[(i + npts - 1u) % npts];
+                    const auto& P = verts[i];
+                    const auto& B = verts[(i + 1u) % npts];
+                    float ax = A.x - P.x, ay = A.y - P.y;
+                    float bx = B.x - P.x, by = B.y - P.y;
+                    const float la = std::hypot(ax, ay), lb = std::hypot(bx, by);
+                    if (la > 1e-4f && lb > 1e-4f) {
+                        ax /= la; ay /= la;
+                        float rx = ax + bx / lb, ry = ay + by / lb;
+                        const float rl = std::hypot(rx, ry);
+                        if (rl > 1e-4f) {
+                            rx /= rl; ry /= rl;
+                            const float push = 1.2f + std::min(P.r, 0.4f * std::min(la, lb));
+                            ImVec2 fsc{};
+                            if (project_world_to_screen(cam_view, vp, to_world({P.x + rx * push, P.y + ry * push, 0.0f}), fsc) &&
+                                std::hypot(mouse_pos.x - fsc.x, mouse_pos.y - fsc.y) <= 9.0f) {
+                                return true;
+                            }
+                        }
+                    }
+                }
+                continue;
+            }
+            ImVec2 sc{};
+            if (project_world_to_screen(cam_view, vp, to_world({verts[i].x, verts[i].y, 0.0f}), sc) &&
+                std::hypot(mouse_pos.x - sc.x, mouse_pos.y - sc.y) <= 11.0f) {
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
 bool StudioApp::draw_curve_overlay_and_handle_input(ImDrawList* dl,
                                                     const sdf_engine::CameraView& cam_view,
                                                     const StudioViewportRect& vp,
@@ -6808,14 +8325,19 @@ bool StudioApp::draw_curve_overlay_and_handle_input(ImDrawList* dl,
                                                     bool gizmo_busy) {
     if (!dl || !sel_.shape_mode || sel_.object_id == 0u || sel_.op_id == 0u) {
         curve_pt_snap_dragging_ = false;
+        curve_pt_free_dragging_ = false;
+        curve_pt_press_armed_ = false;
         curve_pt_drag_idx_ = -1;
         return false;
     }
     auto* obj = doc::find_object(doc_, sel_.object_id);
     auto* grp = obj ? doc::find_group_by_cid(doc_, obj->cid) : nullptr;
     auto* op = grp ? doc::find_op_recursive(grp->ops, sel_.op_id) : nullptr;
-    if (!op || !doc::is_curve_op_type(op->type) || op->curve_points.empty()) {
+    if (!op || !doc::is_curve_op_type(op->type) || op->curve_points.empty() ||
+        (op->tube_struct_mode == doc::TubeStructMode::Loft && sel_.tube_sub_mode == doc::CurveEditSubMode::Sections)) {
         curve_pt_snap_dragging_ = false;
+        curve_pt_free_dragging_ = false;
+        curve_pt_press_armed_ = false;
         curve_pt_drag_idx_ = -1;
         return false;
     }
@@ -6888,6 +8410,73 @@ bool StudioApp::draw_curve_overlay_and_handle_input(ImDrawList* dl,
         }
     }
 
+    auto find_best_segment = [&](float max_px, float& out_t) -> int32_t {
+        int32_t best_seg = -1;
+        float best_d = max_px;
+        out_t = 0.5f;
+        for (size_t i = 0; i < seg_count; ++i) {
+            const size_t j = (i + 1u) % npts;
+            if (!pts_ok[i] || !pts_ok[j]) continue;
+            const float abx = pts_sc[j].x - pts_sc[i].x;
+            const float aby = pts_sc[j].y - pts_sc[i].y;
+            const float apx = mio.MousePos.x - pts_sc[i].x;
+            const float apy = mio.MousePos.y - pts_sc[i].y;
+            const float ab2 = abx * abx + aby * aby;
+            const float t = (ab2 > 1e-4f) ? std::clamp((apx * abx + apy * aby) / ab2, 0.05f, 0.95f) : 0.5f;
+            const float d = std::hypot(apx - abx * t, apy - aby * t);
+            if (d <= best_d) {
+                best_d = d;
+                best_seg = static_cast<int32_t>(i);
+                out_t = t;
+            }
+        }
+        return best_seg;
+    };
+
+    const bool extend_from_start = (!op->closed && sel_.curve_point_idx == 0);
+    const size_t anchor_idx = extend_from_start ? 0u : (npts - 1u);
+    auto compute_ctrl_point_at_mouse = [&](std::array<float, 3>& out_lp) -> bool {
+        const StudioRay ray = screen_ray(cam_view, vp, mio.MousePos.x, mio.MousePos.y);
+        const float ref_r = op->curve_points[anchor_idx].radius_mm;
+        std::array<float, 3> hit_w{}, n_w{};
+        if (pick_surface_excluding(ray, op->id, hit_w, n_w)) {
+            const std::array<float, 3> snap_w{
+                hit_w[0] + n_w[0] * (ref_r + snap_embed_mm_),
+                hit_w[1] + n_w[1] * (ref_r + snap_embed_mm_),
+                hit_w[2] + n_w[2] * (ref_r + snap_embed_mm_),
+            };
+            if (world_to_op_local_point(doc_, sel_.object_id, op->id, snap_w, out_lp, mmask)) {
+                if (!op->curve_is_3d) out_lp[2] = z0_2d;
+                return true;
+            }
+        }
+        const auto& lp_ref = op->curve_points[anchor_idx].pos;
+        const std::array<float, 3> ref_local{lp_ref[0], lp_ref[1], op->curve_is_3d ? lp_ref[2] : z0_2d};
+        const auto ref_w = to_world(ref_local);
+        std::array<float, 3> plane_n = cam_view.forward;
+        if (!op->curve_is_3d) {
+            const auto z1_w = to_world({ref_local[0], ref_local[1], ref_local[2] + 1.0f});
+            const float dx = z1_w[0] - ref_w[0], dy = z1_w[1] - ref_w[1], dz = z1_w[2] - ref_w[2];
+            const float dl_n = std::sqrt(dx * dx + dy * dy + dz * dz);
+            if (dl_n > 1e-6f) {
+                const std::array<float, 3> z_n{dx / dl_n, dy / dl_n, dz / dl_n};
+                if (std::abs(z_n[0] * ray.d[0] + z_n[1] * ray.d[1] + z_n[2] * ray.d[2]) >= 0.08f) {
+                    plane_n = z_n;
+                }
+            }
+        }
+        const float denom = plane_n[0] * ray.d[0] + plane_n[1] * ray.d[1] + plane_n[2] * ray.d[2];
+        if (std::abs(denom) <= 1e-4f) return false;
+        const float t_p = ((ref_w[0] - ray.o[0]) * plane_n[0] +
+                           (ref_w[1] - ray.o[1]) * plane_n[1] +
+                           (ref_w[2] - ray.o[2]) * plane_n[2]) / denom;
+        if (t_p <= 0.01f || t_p >= 1200.0f) return false;
+        const std::array<float, 3> pw{ray.o[0] + ray.d[0] * t_p, ray.o[1] + ray.d[1] * t_p, ray.o[2] + ray.d[2] * t_p};
+        if (!world_to_op_local_point(doc_, sel_.object_id, op->id, pw, out_lp, mmask)) return false;
+        if (!op->curve_is_3d) out_lp[2] = z0_2d;
+        return true;
+    };
+
     for (size_t i = 0; i < npts; ++i) {
         if (!pts_ok[i]) continue;
         const bool is_sel = (sel_.curve_point_idx == static_cast<int32_t>(i));
@@ -6895,18 +8484,50 @@ bool StudioApp::draw_curve_overlay_and_handle_input(ImDrawList* dl,
         const float r_px = is_sel ? 7.0f : (is_hov ? 6.0f : 4.8f);
         const ImU32 fill_c = is_sel
                                  ? IM_COL32(255, 215, 45, 245)
-                                 : (is_hov ? IM_COL32(140, 245, 255, 245) : IM_COL32(60, 210, 245, 225));
+                                 : (is_hov ? IM_COL32(140, 245, 255, 245) : IM_COL32(235, 240, 248, 225));
         dl->AddCircleFilled(pts_sc[i], r_px, fill_c, 16);
-        dl->AddCircle(pts_sc[i], r_px, IM_COL32(255, 255, 255, is_sel ? 255 : 200), 16, is_sel ? 2.0f : 1.2f);
+        dl->AddCircle(pts_sc[i], r_px, is_sel ? IM_COL32(255, 255, 255, 255) : IM_COL32(40, 50, 68, 220),
+                      16, is_sel ? 2.0f : 1.2f);
         char lbl[16]{};
         std::snprintf(lbl, sizeof(lbl), "%zu", i);
         dl->AddText(ImVec2(pts_sc[i].x + r_px + 3.0f, pts_sc[i].y - 7.0f), IM_COL32(240, 245, 255, 220), lbl);
     }
 
     if (pen_machine_.config().enabled) {
+        if (curve_pt_free_dragging_ || curve_pt_snap_dragging_) {
+            history_.commit_drag(doc_, sel_);
+        }
         curve_pt_snap_dragging_ = false;
+        curve_pt_free_dragging_ = false;
+        curve_pt_press_armed_ = false;
         curve_pt_drag_idx_ = -1;
         return false;
+    }
+
+    // Ghost preview when Ctrl held for directional extension / mid-span insertion
+    if (viewport_hovered && !gizmo_busy && !curve_pt_snap_dragging_ && !curve_pt_free_dragging_ &&
+        !curve_pt_press_armed_ && mio.KeyCtrl && !mio.KeyShift && !mio.KeyAlt && hover_pt < 0 &&
+        op->curve_points.size() < doc::kMaxCurvePoints) {
+        float seg_t = 0.5f;
+        const int32_t hov_seg = find_best_segment(12.0f, seg_t);
+        if (hov_seg >= 0 && pts_ok[static_cast<size_t>(hov_seg)] && pts_ok[(static_cast<size_t>(hov_seg) + 1u) % npts]) {
+            const auto& sa = pts_sc[static_cast<size_t>(hov_seg)];
+            const auto& sb = pts_sc[(static_cast<size_t>(hov_seg) + 1u) % npts];
+            const ImVec2 gp(sa.x + (sb.x - sa.x) * seg_t, sa.y + (sb.y - sa.y) * seg_t);
+            dl->AddCircle(gp, 6.0f, IM_COL32(100, 240, 255, 200), 16, 1.8f);
+        } else if (!op->closed) {
+            std::array<float, 3> prev_lp{};
+            ImVec2 ghost_sc{};
+            if (compute_ctrl_point_at_mouse(prev_lp) &&
+                project_world_to_screen(cam_view, vp, to_world(prev_lp), ghost_sc)) {
+                if (pts_ok[anchor_idx]) {
+                    dl->AddLine(pts_sc[anchor_idx], ghost_sc, IM_COL32(100, 235, 255, 165), 1.6f);
+                }
+                dl->AddCircle(ghost_sc, 5.8f, IM_COL32(100, 240, 255, 205), 16, 1.8f);
+                dl->AddText(ImVec2(ghost_sc.x + 8.0f, ghost_sc.y - 7.0f),
+                            IM_COL32(140, 245, 255, 210), extend_from_start ? "+#0" : "+End");
+            }
+        }
     }
 
     auto apply_snap_at_mouse = [&](int32_t pt_idx) -> bool {
@@ -6932,16 +8553,64 @@ bool StudioApp::draw_curve_overlay_and_handle_input(ImDrawList* dl,
         return true;
     };
 
-    if (curve_pt_snap_dragging_) {
+    auto apply_free_drag_at_mouse = [&](int32_t pt_idx) -> bool {
+        if (pt_idx < 0 || static_cast<size_t>(pt_idx) >= op->curve_points.size()) return false;
+        const StudioRay ray = screen_ray(cam_view, vp, mio.MousePos.x, mio.MousePos.y);
+        const float denom = curve_pt_press_plane_n_[0] * ray.d[0] +
+                            curve_pt_press_plane_n_[1] * ray.d[1] +
+                            curve_pt_press_plane_n_[2] * ray.d[2];
+        if (std::abs(denom) <= 1e-4f) return false;
+        const float t_p = ((curve_pt_press_plane_p_[0] - ray.o[0]) * curve_pt_press_plane_n_[0] +
+                           (curve_pt_press_plane_p_[1] - ray.o[1]) * curve_pt_press_plane_n_[1] +
+                           (curve_pt_press_plane_p_[2] - ray.o[2]) * curve_pt_press_plane_n_[2]) / denom;
+        if (t_p <= 0.01f || t_p >= 2000.0f) return false;
+        const std::array<float, 3> pw{
+            ray.o[0] + ray.d[0] * t_p,
+            ray.o[1] + ray.d[1] * t_p,
+            ray.o[2] + ray.d[2] * t_p,
+        };
+        std::array<float, 3> new_lp{};
+        if (!world_to_op_local_point(doc_, sel_.object_id, op->id, pw, new_lp, mmask)) return false;
+        auto& cp = op->curve_points[static_cast<size_t>(pt_idx)];
+        cp.pos[0] = new_lp[0];
+        cp.pos[1] = new_lp[1];
+        if (op->curve_is_3d) cp.pos[2] = new_lp[2];
+        else cp.pos[2] = op->curve_points[0].pos[2];
+        sync_document_to_engine("", false, false);
+        last_status_ = "Drag Curve Point #" + std::to_string(pt_idx);
+        return true;
+    };
+
+    if (curve_pt_snap_dragging_ || curve_pt_free_dragging_) {
         if (!ImGui::IsMouseDown(ImGuiMouseButton_Left) ||
             curve_pt_drag_idx_ < 0 ||
             static_cast<size_t>(curve_pt_drag_idx_) >= op->curve_points.size()) {
             history_.commit_drag(doc_, sel_);
             curve_pt_snap_dragging_ = false;
+            curve_pt_free_dragging_ = false;
             curve_pt_drag_idx_ = -1;
             camera_dirty_ = true;
-        } else if (viewport_hovered && (std::abs(mio.MouseDelta.x) > 0.1f || std::abs(mio.MouseDelta.y) > 0.1f)) {
-            apply_snap_at_mouse(curve_pt_drag_idx_);
+        } else if (std::abs(mio.MouseDelta.x) > 0.1f || std::abs(mio.MouseDelta.y) > 0.1f) {
+            if (curve_pt_snap_dragging_) apply_snap_at_mouse(curve_pt_drag_idx_);
+            else apply_free_drag_at_mouse(curve_pt_drag_idx_);
+        }
+        return true;
+    }
+
+    if (curve_pt_press_armed_) {
+        if (!ImGui::IsMouseDown(ImGuiMouseButton_Left) ||
+            curve_pt_press_idx_ < 0 ||
+            static_cast<size_t>(curve_pt_press_idx_) >= op->curve_points.size()) {
+            curve_pt_press_armed_ = false;
+            curve_pt_press_idx_ = -1;
+        } else if (std::hypot(mio.MousePos.x - curve_pt_press_pos_.x,
+                              mio.MousePos.y - curve_pt_press_pos_.y) >= 4.0f) {
+            curve_pt_free_dragging_ = true;
+            curve_pt_drag_idx_ = curve_pt_press_idx_;
+            curve_pt_press_armed_ = false;
+            curve_pt_press_idx_ = -1;
+            history_.begin_drag("Drag Curve Point", doc_, sel_);
+            apply_free_drag_at_mouse(curve_pt_drag_idx_);
         }
         return true;
     }
@@ -6949,39 +8618,47 @@ bool StudioApp::draw_curve_overlay_and_handle_input(ImDrawList* dl,
     if (viewport_hovered && !gizmo_busy && ImGui::IsMouseClicked(ImGuiMouseButton_Left)) {
         if (hover_pt >= 0) {
             sel_.curve_point_idx = hover_pt;
+            if (op->tube_struct_mode == doc::TubeStructMode::Loft) {
+                sel_.tube_sub_mode = doc::CurveEditSubMode::Spine;
+                sel_.loft_station_idx = -1;
+                sel_.loft_vert_idx = -1;
+            }
             camera_dirty_ = true;
             if (mio.KeyCtrl && !mio.KeyShift && !mio.KeyAlt) {
                 curve_pt_snap_dragging_ = true;
                 curve_pt_drag_idx_ = hover_pt;
                 history_.begin_drag("Curve Point Surface Snap", doc_, sel_);
                 apply_snap_at_mouse(hover_pt);
-            } else {
+            } else if (!mio.KeyShift && !mio.KeyAlt) {
+                const auto& cp = op->curve_points[static_cast<size_t>(hover_pt)];
+                const std::array<float, 3> lp{cp.pos[0], cp.pos[1], op->curve_is_3d ? cp.pos[2] : z0_2d};
+                curve_pt_press_plane_p_ = to_world(lp);
+                curve_pt_press_plane_n_ = cam_view.forward;
+                if (!op->curve_is_3d) {
+                    const auto z1_w = to_world({lp[0], lp[1], lp[2] + 1.0f});
+                    const float dx = z1_w[0] - curve_pt_press_plane_p_[0];
+                    const float dy = z1_w[1] - curve_pt_press_plane_p_[1];
+                    const float dz = z1_w[2] - curve_pt_press_plane_p_[2];
+                    const float dl_n = std::sqrt(dx * dx + dy * dy + dz * dz);
+                    const StudioRay ray0 = screen_ray(cam_view, vp, mio.MousePos.x, mio.MousePos.y);
+                    if (dl_n > 1e-6f) {
+                        const std::array<float, 3> z_n{dx / dl_n, dy / dl_n, dz / dl_n};
+                        if (std::abs(z_n[0] * ray0.d[0] + z_n[1] * ray0.d[1] + z_n[2] * ray0.d[2]) >= 0.08f) {
+                            curve_pt_press_plane_n_ = z_n;
+                        }
+                    }
+                }
+                curve_pt_press_armed_ = true;
+                curve_pt_press_idx_ = hover_pt;
+                curve_pt_press_pos_ = mio.MousePos;
                 last_status_ = "Curve Point #" + std::to_string(hover_pt);
             }
             return true;
         }
 
         if (mio.KeyCtrl && !mio.KeyShift && !mio.KeyAlt && op->curve_points.size() < doc::kMaxCurvePoints) {
-            // Check segment hit <= 12px for mid-span insertion
-            int32_t best_seg = -1;
-            float best_seg_dist = 12.0f;
             float best_seg_t = 0.5f;
-            for (size_t i = 0; i < seg_count; ++i) {
-                const size_t j = (i + 1u) % npts;
-                if (!pts_ok[i] || !pts_ok[j]) continue;
-                const float abx = pts_sc[j].x - pts_sc[i].x;
-                const float aby = pts_sc[j].y - pts_sc[i].y;
-                const float apx = mio.MousePos.x - pts_sc[i].x;
-                const float apy = mio.MousePos.y - pts_sc[i].y;
-                const float ab2 = abx * abx + aby * aby;
-                const float t = (ab2 > 1e-4f) ? std::clamp((apx * abx + apy * aby) / ab2, 0.05f, 0.95f) : 0.5f;
-                const float d = std::hypot(apx - abx * t, apy - aby * t);
-                if (d <= best_seg_dist) {
-                    best_seg_dist = d;
-                    best_seg = static_cast<int32_t>(i);
-                    best_seg_t = t;
-                }
-            }
+            const int32_t best_seg = find_best_segment(op->closed ? 48.0f : 12.0f, best_seg_t);
             if (best_seg >= 0) {
                 const auto& pa = op->curve_points[static_cast<size_t>(best_seg)];
                 const auto& pb = op->curve_points[(static_cast<size_t>(best_seg) + 1u) % npts];
@@ -6999,57 +8676,24 @@ bool StudioApp::draw_curve_overlay_and_handle_input(ImDrawList* dl,
                 return true;
             }
 
-            // Append point: surface snap on external solid or intersect curve working plane
-            const StudioRay ray = screen_ray(cam_view, vp, mio.MousePos.x, mio.MousePos.y);
-            const float last_r = op->curve_points.back().radius_mm;
-            std::array<float, 3> hit_w{}, n_w{}, new_lp{};
-            bool have_new = false;
-            if (pick_surface_excluding(ray, op->id, hit_w, n_w)) {
-                const std::array<float, 3> snap_w{
-                    hit_w[0] + n_w[0] * (last_r + snap_embed_mm_),
-                    hit_w[1] + n_w[1] * (last_r + snap_embed_mm_),
-                    hit_w[2] + n_w[2] * (last_r + snap_embed_mm_),
-                };
-                have_new = world_to_op_local_point(doc_, sel_.object_id, op->id, snap_w, new_lp, mmask);
-            }
-            if (!have_new) {
-                const auto& lp_last = op->curve_points.back().pos;
-                const std::array<float, 3> last_ref{lp_last[0], lp_last[1], op->curve_is_3d ? lp_last[2] : z0_2d};
-                const auto last_w = to_world(last_ref);
-                std::array<float, 3> plane_n = cam_view.forward;
-                if (!op->curve_is_3d) {
-                    const auto z1_w = to_world({last_ref[0], last_ref[1], last_ref[2] + 1.0f});
-                    const float dx = z1_w[0] - last_w[0];
-                    const float dy = z1_w[1] - last_w[1];
-                    const float dz = z1_w[2] - last_w[2];
-                    const float dl_n = std::sqrt(dx * dx + dy * dy + dz * dz);
-                    if (dl_n > 1e-6f) plane_n = {dx / dl_n, dy / dl_n, dz / dl_n};
-                }
-                const float denom = plane_n[0] * ray.d[0] + plane_n[1] * ray.d[1] + plane_n[2] * ray.d[2];
-                if (std::abs(denom) > 1e-4f) {
-                    const float t_p = ((last_w[0] - ray.o[0]) * plane_n[0] +
-                                       (last_w[1] - ray.o[1]) * plane_n[1] +
-                                       (last_w[2] - ray.o[2]) * plane_n[2]) / denom;
-                    if (t_p > 0.01f && t_p < 500.0f) {
-                        const std::array<float, 3> pw{
-                            ray.o[0] + ray.d[0] * t_p,
-                            ray.o[1] + ray.d[1] * t_p,
-                            ray.o[2] + ray.d[2] * t_p,
-                        };
-                        have_new = world_to_op_local_point(doc_, sel_.object_id, op->id, pw, new_lp, mmask);
+            if (!op->closed) {
+                std::array<float, 3> new_lp{};
+                if (compute_ctrl_point_at_mouse(new_lp)) {
+                    doc::CurvePointNode np{};
+                    np.pos = new_lp;
+                    np.radius_mm = op->curve_points[anchor_idx].radius_mm;
+                    np.smooth_corner = true;
+                    if (extend_from_start) {
+                        op->curve_points.insert(op->curve_points.begin(), np);
+                        sel_.curve_point_idx = 0;
+                        sync_document_to_engine("Prepend Curve Point", true, false);
+                    } else {
+                        op->curve_points.push_back(np);
+                        sel_.curve_point_idx = static_cast<int32_t>(op->curve_points.size() - 1u);
+                        sync_document_to_engine("Append Curve Point", true, false);
                     }
+                    return true;
                 }
-            }
-            if (have_new) {
-                if (!op->curve_is_3d) new_lp[2] = z0_2d;
-                doc::CurvePointNode np{};
-                np.pos = new_lp;
-                np.radius_mm = last_r;
-                np.smooth_corner = true;
-                op->curve_points.push_back(np);
-                sel_.curve_point_idx = static_cast<int32_t>(op->curve_points.size() - 1u);
-                sync_document_to_engine("Append Curve Point", true, false);
-                return true;
             }
         }
     }
@@ -7064,6 +8708,8 @@ bool StudioApp::draw_bpoly_overlay_and_handle_input(ImDrawList* dl,
     if (!dl || !sel_.shape_mode || sel_.object_id == 0u || sel_.op_id == 0u) {
         bpoly_vert_dragging_ = false;
         bpoly_fillet_dragging_ = false;
+        bpoly_vert_press_armed_ = false;
+        bpoly_fillet_press_armed_ = false;
         return false;
     }
     auto* obj = doc::find_object(doc_, sel_.object_id);
@@ -7072,16 +8718,22 @@ bool StudioApp::draw_bpoly_overlay_and_handle_input(ImDrawList* dl,
     if (!op || op->type != "bpoly") {
         bpoly_vert_dragging_ = false;
         bpoly_fillet_dragging_ = false;
+        bpoly_vert_press_armed_ = false;
+        bpoly_fillet_press_armed_ = false;
         return false;
     }
     auto verts = parse_bpoly_ui(*op);
     if (verts.size() < 3u) {
         bpoly_vert_dragging_ = false;
         bpoly_fillet_dragging_ = false;
+        bpoly_vert_press_armed_ = false;
+        bpoly_fillet_press_armed_ = false;
         return false;
     }
     const size_t npts = verts.size();
-    bpoly_vert_idx_ = std::clamp(bpoly_vert_idx_, 0, static_cast<int32_t>(npts) - 1);
+    if (sel_.bpoly_vert_idx >= static_cast<int32_t>(npts)) {
+        sel_.bpoly_vert_idx = static_cast<int32_t>(npts) - 1;
+    }
 
     const uint8_t mmask = op->has_m_flag
                               ? static_cast<uint8_t>(sel_.mirror_copy_mask & static_cast<uint8_t>(op->m_flag & 7))
@@ -7100,14 +8752,28 @@ bool StudioApp::draw_bpoly_overlay_and_handle_input(ImDrawList* dl,
     for (size_t i = 0; i < npts; ++i) {
         const size_t j = (i + 1u) % npts;
         if (pts_ok[i] && pts_ok[j]) {
-            dl->AddLine(pts_sc[i], pts_sc[j], IM_COL32(255, 195, 65, 225), 2.0f);
+            dl->AddLine(pts_sc[i], pts_sc[j], IM_COL32(130, 190, 235, 95), 1.1f);
+        }
+    }
+    // Render evaluated smooth/filleted Contour2D outline in amber
+    {
+        const auto cb_ov = doc::build_bpoly_contour(*op, 1.0, 1.0, false);
+        if (cb_ov.valid && !cb_ov.segments.empty()) {
+            for (const auto& sg : cb_ov.segments) {
+                ImVec2 s0{}, s1{};
+                if (project_world_to_screen(cam_view, vp, to_world({sg.ax, sg.ay, 0.0f}), s0) &&
+                    project_world_to_screen(cam_view, vp, to_world({sg.bx, sg.by, 0.0f}), s1)) {
+                    dl->AddLine(s0, s1, IM_COL32(255, 195, 65, 225), 2.0f);
+                }
+            }
         }
     }
 
-    // Fillet handle dot along corner bisector in local XY
+    // Fillet handle dot along corner bisector in local XY (for sharp/fillet corners)
     std::vector<ImVec2> fil_sc(npts);
     std::vector<bool> fil_ok(npts, false);
     for (size_t i = 0; i < npts; ++i) {
+        if (verts[i].smooth) continue;
         const auto& A = verts[(i + npts - 1u) % npts];
         const auto& P = verts[i];
         const auto& B = verts[(i + 1u) % npts];
@@ -7137,7 +8803,7 @@ bool StudioApp::draw_bpoly_overlay_and_handle_input(ImDrawList* dl,
                 const float d = std::hypot(mio.MousePos.x - pts_sc[i].x, mio.MousePos.y - pts_sc[i].y);
                 if (d < best_vd) { best_vd = d; hover_v = static_cast<int32_t>(i); }
             }
-            if (fil_ok[i] && i == static_cast<size_t>(bpoly_vert_idx_)) {
+            if (fil_ok[i] && sel_.bpoly_vert_idx >= 0 && i == static_cast<size_t>(sel_.bpoly_vert_idx)) {
                 const float d = std::hypot(mio.MousePos.x - fil_sc[i].x, mio.MousePos.y - fil_sc[i].y);
                 if (d < best_fd) { best_fd = d; hover_fil = static_cast<int32_t>(i); }
             }
@@ -7146,14 +8812,19 @@ bool StudioApp::draw_bpoly_overlay_and_handle_input(ImDrawList* dl,
 
     for (size_t i = 0; i < npts; ++i) {
         if (!pts_ok[i]) continue;
-        const bool is_sel = (bpoly_vert_idx_ == static_cast<int32_t>(i));
+        const bool is_sel = (sel_.bpoly_vert_idx == static_cast<int32_t>(i));
         const bool is_hov = (hover_v == static_cast<int32_t>(i));
         const float rp = is_sel ? 7.0f : (is_hov ? 6.0f : 4.8f);
-        const ImU32 col = is_sel ? IM_COL32(255, 220, 50, 248) : (is_hov ? IM_COL32(150, 245, 255, 240) : IM_COL32(255, 145, 55, 230));
+        const ImU32 col = is_sel
+            ? IM_COL32(255, 220, 50, 248)
+            : (is_hov ? IM_COL32(150, 245, 255, 240)
+                      : (verts[i].smooth ? IM_COL32(120, 220, 255, 230) : IM_COL32(235, 240, 248, 225)));
         dl->AddCircleFilled(pts_sc[i], rp, col, 16);
-        dl->AddCircle(pts_sc[i], rp, IM_COL32(255, 255, 255, 230), 16, is_sel ? 1.8f : 1.1f);
-        char vtag[24]{};
-        std::snprintf(vtag, sizeof(vtag), verts[i].r > 0.05f ? "v%zu(r%.1f)" : "v%zu", i, verts[i].r);
+        dl->AddCircle(pts_sc[i], rp, is_sel ? IM_COL32(255, 255, 255, 240) : IM_COL32(40, 50, 68, 220), 16, is_sel ? 1.8f : 1.1f);
+        char vtag[32]{};
+        std::snprintf(vtag, sizeof(vtag),
+                      verts[i].smooth ? "v%zu*" : (verts[i].r > 0.05f ? "v%zu(r%.1f)" : "v%zu"),
+                      i, verts[i].r);
         dl->AddText(ImVec2(pts_sc[i].x + rp + 3.0f, pts_sc[i].y - 7.0f), IM_COL32(255, 240, 200, 220), vtag);
         if (is_sel && fil_ok[i]) {
             dl->AddLine(pts_sc[i], fil_sc[i], IM_COL32(80, 230, 255, 200), 1.4f);
@@ -7161,22 +8832,72 @@ bool StudioApp::draw_bpoly_overlay_and_handle_input(ImDrawList* dl,
         }
     }
 
-    if (pen_machine_.config().enabled) return false;
+    if (pen_machine_.config().enabled) {
+        if (bpoly_vert_dragging_ || bpoly_fillet_dragging_) history_.commit_drag(doc_, sel_);
+        bpoly_vert_dragging_ = false;
+        bpoly_fillet_dragging_ = false;
+        bpoly_vert_press_armed_ = false;
+        bpoly_fillet_press_armed_ = false;
+        return false;
+    }
+
+    auto find_best_edge = [&](float max_px, float& out_u) -> int32_t {
+        int32_t best_e = -1;
+        float best_ed = max_px;
+        out_u = 0.5f;
+        for (size_t i = 0; i < npts; ++i) {
+            const size_t j = (i + 1u) % npts;
+            if (!pts_ok[i] || !pts_ok[j]) continue;
+            const float ex = pts_sc[j].x - pts_sc[i].x, ey = pts_sc[j].y - pts_sc[i].y;
+            const float ee = ex * ex + ey * ey;
+            if (ee < 1e-4f) continue;
+            const float u = std::clamp(((mio.MousePos.x - pts_sc[i].x) * ex + (mio.MousePos.y - pts_sc[i].y) * ey) / ee, 0.05f, 0.95f);
+            const float d = std::hypot(mio.MousePos.x - (pts_sc[i].x + ex * u), mio.MousePos.y - (pts_sc[i].y + ey * u));
+            if (d < best_ed) {
+                best_ed = d;
+                best_e = static_cast<int32_t>(i);
+                out_u = u;
+            }
+        }
+        return best_e;
+    };
+
+    if (viewport_hovered && !gizmo_busy && !bpoly_vert_dragging_ && !bpoly_fillet_dragging_ &&
+        !bpoly_vert_press_armed_ && !bpoly_fillet_press_armed_ &&
+        mio.KeyCtrl && !mio.KeyShift && !mio.KeyAlt && hover_v < 0 && hover_fil < 0) {
+        float eu = 0.5f;
+        const int32_t he = find_best_edge(12.0f, eu);
+        if (he >= 0) {
+            const size_t ha = static_cast<size_t>(he);
+            const size_t hb = (ha + 1u) % npts;
+            const ImVec2 gp(pts_sc[ha].x + (pts_sc[hb].x - pts_sc[ha].x) * eu,
+                            pts_sc[ha].y + (pts_sc[hb].y - pts_sc[ha].y) * eu);
+            dl->AddCircle(gp, 6.0f, IM_COL32(100, 240, 255, 200), 16, 1.8f);
+        }
+    }
 
     auto ray_to_bpoly_xy = [&](float mx, float my, std::array<float, 2>& out_xy) -> bool {
         const StudioRay ray = screen_ray(cam_view, vp, mx, my);
-        const auto org_w = to_world({0.0f, 0.0f, 0.0f});
-        const auto z1_w = to_world({0.0f, 0.0f, 1.0f});
+        std::array<float, 3> ref_lp{0.0f, 0.0f, 0.0f};
+        if (sel_.bpoly_vert_idx >= 0 && static_cast<size_t>(sel_.bpoly_vert_idx) < verts.size()) {
+            ref_lp = {verts[static_cast<size_t>(sel_.bpoly_vert_idx)].x, verts[static_cast<size_t>(sel_.bpoly_vert_idx)].y, 0.0f};
+        }
+        const auto org_w = to_world(ref_lp);
+        const auto z1_w = to_world({ref_lp[0], ref_lp[1], 1.0f});
         const float dx = z1_w[0] - org_w[0], dy = z1_w[1] - org_w[1], dz = z1_w[2] - org_w[2];
         const float nl = std::hypot(dx, std::hypot(dy, dz));
         if (nl < 1e-6f) return false;
-        const std::array<float, 3> pn{dx / nl, dy / nl, dz / nl};
-        const float denom = pn[0] * ray.d[0] + pn[1] * ray.d[1] + pn[2] * ray.d[2];
+        std::array<float, 3> pn{dx / nl, dy / nl, dz / nl};
+        float denom = pn[0] * ray.d[0] + pn[1] * ray.d[1] + pn[2] * ray.d[2];
+        if (std::abs(denom) < 0.08f) {
+            pn = cam_view.forward;
+            denom = pn[0] * ray.d[0] + pn[1] * ray.d[1] + pn[2] * ray.d[2];
+        }
         if (std::abs(denom) < 1e-4f) return false;
         const float t_p = ((org_w[0] - ray.o[0]) * pn[0] +
                            (org_w[1] - ray.o[1]) * pn[1] +
                            (org_w[2] - ray.o[2]) * pn[2]) / denom;
-        if (t_p <= 0.01f || t_p >= 1200.0f) return false;
+        if (t_p <= 0.01f || t_p >= 2000.0f) return false;
         const std::array<float, 3> pw{
             ray.o[0] + ray.d[0] * t_p,
             ray.o[1] + ray.d[1] * t_p,
@@ -7189,23 +8910,53 @@ bool StudioApp::draw_bpoly_overlay_and_handle_input(ImDrawList* dl,
     };
 
     if (bpoly_vert_dragging_ || bpoly_fillet_dragging_) {
-        if (!ImGui::IsMouseDown(ImGuiMouseButton_Left)) {
+        if (!ImGui::IsMouseDown(ImGuiMouseButton_Left) ||
+            sel_.bpoly_vert_idx < 0 ||
+            static_cast<size_t>(sel_.bpoly_vert_idx) >= verts.size()) {
             history_.commit_drag(doc_, sel_);
             bpoly_vert_dragging_ = false;
             bpoly_fillet_dragging_ = false;
             camera_dirty_ = true;
-        } else if (viewport_hovered && (std::abs(mio.MouseDelta.x) > 0.1f || std::abs(mio.MouseDelta.y) > 0.1f)) {
+        } else if (std::abs(mio.MouseDelta.x) > 0.1f || std::abs(mio.MouseDelta.y) > 0.1f) {
             std::array<float, 2> nxy{};
             if (ray_to_bpoly_xy(mio.MousePos.x, mio.MousePos.y, nxy)) {
-                auto& vt = verts[static_cast<size_t>(bpoly_vert_idx_)];
+                auto& vt = verts[static_cast<size_t>(sel_.bpoly_vert_idx)];
                 if (bpoly_fillet_dragging_) {
                     vt.r = std::clamp(std::hypot(nxy[0] - vt.x, nxy[1] - vt.y), 0.0f, 120.0f);
                     last_status_ = "Drag BPoly Fillet v_r";
                 } else {
                     vt.x = nxy[0];
                     vt.y = nxy[1];
-                    last_status_ = "Drag BPoly Vertex";
+                    last_status_ = "Drag BPoly Vertex #" + std::to_string(sel_.bpoly_vert_idx);
                 }
+                write_bpoly_ui(*op, verts);
+                sync_document_to_engine("", false, false);
+            }
+        }
+        return true;
+    }
+
+    if (bpoly_vert_press_armed_ || bpoly_fillet_press_armed_) {
+        if (!ImGui::IsMouseDown(ImGuiMouseButton_Left) ||
+            bpoly_press_idx_ < 0 ||
+            static_cast<size_t>(bpoly_press_idx_) >= verts.size()) {
+            bpoly_vert_press_armed_ = false;
+            bpoly_fillet_press_armed_ = false;
+            bpoly_press_idx_ = -1;
+        } else if (std::hypot(mio.MousePos.x - bpoly_press_pos_.x,
+                              mio.MousePos.y - bpoly_press_pos_.y) >= 4.0f) {
+            sel_.bpoly_vert_idx = bpoly_press_idx_;
+            if (bpoly_fillet_press_armed_) bpoly_fillet_dragging_ = true;
+            else bpoly_vert_dragging_ = true;
+            bpoly_vert_press_armed_ = false;
+            bpoly_fillet_press_armed_ = false;
+            bpoly_press_idx_ = -1;
+            history_.begin_drag(bpoly_fillet_dragging_ ? "Drag BPoly Fillet" : "Drag BPoly Vertex", doc_, sel_);
+            std::array<float, 2> nxy{};
+            if (ray_to_bpoly_xy(mio.MousePos.x, mio.MousePos.y, nxy)) {
+                auto& vt = verts[static_cast<size_t>(sel_.bpoly_vert_idx)];
+                if (bpoly_fillet_dragging_) vt.r = std::clamp(std::hypot(nxy[0] - vt.x, nxy[1] - vt.y), 0.0f, 120.0f);
+                else { vt.x = nxy[0]; vt.y = nxy[1]; }
                 write_bpoly_ui(*op, verts);
                 sync_document_to_engine("", false, false);
             }
@@ -7215,36 +8966,39 @@ bool StudioApp::draw_bpoly_overlay_and_handle_input(ImDrawList* dl,
 
     if (viewport_hovered && !gizmo_busy && ImGui::IsMouseClicked(ImGuiMouseButton_Left)) {
         if (hover_fil >= 0) {
-            bpoly_vert_idx_ = hover_fil;
-            bpoly_fillet_dragging_ = true;
-            history_.begin_drag("Drag BPoly Fillet", doc_, sel_);
+            sel_.bpoly_vert_idx = hover_fil;
+            bpoly_fillet_press_armed_ = true;
+            bpoly_press_idx_ = hover_fil;
+            bpoly_press_pos_ = mio.MousePos;
+            camera_dirty_ = true;
             return true;
         }
         if (hover_v >= 0) {
-            bpoly_vert_idx_ = hover_v;
-            if (mio.KeyAlt) bpoly_fillet_dragging_ = true;
-            else bpoly_vert_dragging_ = true;
-            history_.begin_drag(bpoly_fillet_dragging_ ? "Drag BPoly Fillet" : "Drag BPoly Vertex", doc_, sel_);
+            sel_.bpoly_vert_idx = hover_v;
+            if (mio.KeyAlt) bpoly_fillet_press_armed_ = true;
+            else bpoly_vert_press_armed_ = true;
+            bpoly_press_idx_ = hover_v;
+            bpoly_press_pos_ = mio.MousePos;
+            camera_dirty_ = true;
+            last_status_ = "BPoly Vertex v" + std::to_string(hover_v);
             return true;
         }
-        if (ImGui::IsMouseDoubleClicked(ImGuiMouseButton_Left)) {
-            int best_e = -1;
-            float best_ed = 10.0f;
-            for (size_t i = 0; i < npts; ++i) {
-                const size_t j = (i + 1u) % npts;
-                if (!pts_ok[i] || !pts_ok[j]) continue;
-                const float ex = pts_sc[j].x - pts_sc[i].x, ey = pts_sc[j].y - pts_sc[i].y;
-                const float ee = ex * ex + ey * ey;
-                if (ee < 1e-4f) continue;
-                const float u = std::clamp(((mio.MousePos.x - pts_sc[i].x) * ex + (mio.MousePos.y - pts_sc[i].y) * ey) / ee, 0.0f, 1.0f);
-                const float d = std::hypot(mio.MousePos.x - (pts_sc[i].x + ex * u), mio.MousePos.y - (pts_sc[i].y + ey * u));
-                if (d < best_ed) { best_ed = d; best_e = static_cast<int>(i); }
-            }
+        const bool want_edge_insert =
+            (mio.KeyCtrl && !mio.KeyShift && !mio.KeyAlt) ||
+            ImGui::IsMouseDoubleClicked(ImGuiMouseButton_Left);
+        if (want_edge_insert) {
+            float edge_u = 0.5f;
+            const int32_t best_e = find_best_edge(12.0f, edge_u);
             if (best_e >= 0) {
                 std::array<float, 2> nxy{};
                 if (ray_to_bpoly_xy(mio.MousePos.x, mio.MousePos.y, nxy)) {
-                    verts.insert(verts.begin() + best_e + 1, BPolyVertUI{nxy[0], nxy[1], 0.0f, 0.0f});
-                    bpoly_vert_idx_ = best_e + 1;
+                    BPolyVertUI nv{};
+                    nv.x = nxy[0];
+                    nv.y = nxy[1];
+                    nv.smooth = verts[static_cast<size_t>(best_e)].smooth ||
+                                verts[(static_cast<size_t>(best_e) + 1u) % npts].smooth;
+                    verts.insert(verts.begin() + best_e + 1, nv);
+                    sel_.bpoly_vert_idx = best_e + 1;
                     write_bpoly_ui(*op, verts);
                     sync_document_to_engine("Insert BPoly Vertex", true, false);
                     return true;
@@ -7382,6 +9136,322 @@ bool StudioApp::draw_view_cube_and_handle_input(ImDrawList* dl,
         return true;
     }
     return over_widget && ImGui::IsMouseDown(ImGuiMouseButton_Left);
+}
+
+bool StudioApp::draw_loft_sections_overlay_and_handle_input(ImDrawList* dl,
+                                                            const sdf_engine::CameraView& cam_view,
+                                                            const StudioViewportRect& vp,
+                                                            bool viewport_hovered,
+                                                            bool gizmo_busy) {
+    if (!dl || !sel_.shape_mode || sel_.object_id == 0u || sel_.op_id == 0u) {
+        loft_vert_dragging_ = false;
+        loft_vert_press_armed_ = false;
+        loft_press_station_ = -1;
+        loft_press_vert_ = -1;
+        return false;
+    }
+    auto* obj = doc::find_object(doc_, sel_.object_id);
+    auto* grp = obj ? doc::find_group_by_cid(doc_, obj->cid) : nullptr;
+    auto* op = grp ? doc::find_op_recursive(grp->ops, sel_.op_id) : nullptr;
+    if (!op || !doc::is_curve_op_type(op->type) ||
+        op->tube_struct_mode != doc::TubeStructMode::Loft ||
+        op->curve_points.empty() || op->tube_loft_stations.empty()) {
+        loft_vert_dragging_ = false;
+        loft_vert_press_armed_ = false;
+        loft_press_station_ = -1;
+        loft_press_vert_ = -1;
+        return false;
+    }
+    if (sel_.tube_sub_mode == doc::CurveEditSubMode::Spine) {
+        loft_vert_dragging_ = false;
+        loft_vert_press_armed_ = false;
+        return false;
+    }
+
+    auto dot_v = [](const std::array<float, 3>& a, const std::array<float, 3>& b) -> float {
+        return a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
+    };
+    auto seg_dist_px = [](ImVec2 p, ImVec2 a, ImVec2 b, float& out_t) -> float {
+        const float dx = b.x - a.x, dy = b.y - a.y;
+        const float dd = dx * dx + dy * dy;
+        out_t = (dd > 1e-4f) ? std::clamp(((p.x - a.x) * dx + (p.y - a.y) * dy) / dd, 0.0f, 1.0f) : 0.0f;
+        const float px = a.x + dx * out_t, py = a.y + dy * out_t;
+        return std::hypot(p.x - px, p.y - py);
+    };
+
+    const ImGuiIO& mio = ImGui::GetIO();
+    const size_t n_st = op->tube_loft_stations.size();
+    std::vector<doc::EvaluatedTubeWorldFrame> st_frames(n_st);
+    std::vector<bool> st_frame_ok(n_st, false);
+    for (size_t k = 0u; k < n_st; ++k) {
+        const auto& st = op->tube_loft_stations[k];
+        st_frame_ok[k] = doc::evaluate_tube_loft_station_world_frame(
+            doc_, sel_.object_id, *op, st.u, st.roll_rad, st_frames[k]) && st_frames[k].valid;
+    }
+
+    const bool full_sections = (sel_.tube_sub_mode == doc::CurveEditSubMode::Sections);
+    int32_t hover_vert = -1;
+    int32_t hover_station_rim = -1;
+    float best_v_dist = 12.0f;
+    float best_rim_dist = 12.0f;
+    float active_rx = 1.0f, active_ry = 1.0f;
+
+    // Draw station cross-section rings & collect interactive vertex / rim handles
+    for (size_t k = 0u; k < n_st; ++k) {
+        if (!st_frame_ok[k]) continue;
+        const auto& st = op->tube_loft_stations[k];
+        const auto& wf = st_frames[k];
+        const float rx = std::max(0.05f, wf.radius_mm * st.scale_x);
+        const float ry = std::max(0.05f, wf.radius_mm * st.scale_y);
+        const bool is_active = full_sections && (static_cast<int32_t>(k) == sel_.loft_station_idx);
+        if (is_active) {
+            active_rx = rx;
+            active_ry = ry;
+        }
+
+        const auto contour = doc::build_loft_station_contour(st.verts, st.round_v);
+        if (contour.valid && !contour.segments.empty()) {
+            std::vector<ImVec2> poly_px;
+            poly_px.reserve(contour.segments.size());
+            bool all_ok = true;
+            for (const auto& sg : contour.segments) {
+                const std::array<float, 3> wp{
+                    wf.pos_world[0] + wf.normal_world[0] * (sg.ax * rx) + wf.binormal_world[0] * (sg.ay * ry),
+                    wf.pos_world[1] + wf.normal_world[1] * (sg.ax * rx) + wf.binormal_world[1] * (sg.ay * ry),
+                    wf.pos_world[2] + wf.normal_world[2] * (sg.ax * rx) + wf.binormal_world[2] * (sg.ay * ry),
+                };
+                ImVec2 sc{};
+                if (!project_world_to_screen(cam_view, vp, wp, sc)) {
+                    all_ok = false;
+                    break;
+                }
+                poly_px.push_back(sc);
+            }
+            if (all_ok && poly_px.size() >= 3u) {
+                const ImU32 ring_col = is_active
+                    ? IM_COL32(255, 204, 72, 245)
+                    : (full_sections ? IM_COL32(95, 195, 255, 175) : IM_COL32(95, 195, 255, 105));
+                dl->AddPolyline(poly_px.data(), static_cast<int>(poly_px.size()), ring_col,
+                                ImDrawFlags_Closed, is_active ? 2.4f : 1.3f);
+            }
+        }
+
+        // Station rim handle (visible on all stations so user can click directly onto another section)
+        const std::array<float, 3> rim_w{
+            wf.pos_world[0] + wf.normal_world[0] * rx,
+            wf.pos_world[1] + wf.normal_world[1] * rx,
+            wf.pos_world[2] + wf.normal_world[2] * rx,
+        };
+        ImVec2 rim_sc{};
+        if (project_world_to_screen(cam_view, vp, rim_w, rim_sc)) {
+            const float dr = std::hypot(mio.MousePos.x - rim_sc.x, mio.MousePos.y - rim_sc.y);
+            if (!is_active && viewport_hovered && !pen_machine_.config().enabled && dr < best_rim_dist) {
+                best_rim_dist = dr;
+                hover_station_rim = static_cast<int32_t>(k);
+            }
+            if (full_sections || dr < 24.0f) {
+                dl->AddCircleFilled(rim_sc, is_active ? 4.5f : 4.0f,
+                                    is_active ? IM_COL32(255, 195, 65, 225) : IM_COL32(95, 200, 255, 210));
+                if (!is_active) {
+                    char s_lbl[12]{};
+                    std::snprintf(s_lbl, sizeof(s_lbl), "S%zu", k);
+                    dl->AddText(ImVec2(rim_sc.x + 6.0f, rim_sc.y - 6.0f), IM_COL32(145, 215, 255, 225), s_lbl);
+                }
+            }
+        }
+
+        if (is_active) {
+            for (size_t vi = 0u; vi < st.verts.size(); ++vi) {
+                const auto& pt = st.verts[vi];
+                const std::array<float, 3> wp{
+                    wf.pos_world[0] + wf.normal_world[0] * (pt[0] * rx) + wf.binormal_world[0] * (pt[1] * ry),
+                    wf.pos_world[1] + wf.normal_world[1] * (pt[0] * rx) + wf.binormal_world[1] * (pt[1] * ry),
+                    wf.pos_world[2] + wf.normal_world[2] * (pt[0] * rx) + wf.binormal_world[2] * (pt[1] * ry),
+                };
+                ImVec2 sc{};
+                if (!project_world_to_screen(cam_view, vp, wp, sc)) continue;
+                const float d = std::hypot(mio.MousePos.x - sc.x, mio.MousePos.y - sc.y);
+                if (viewport_hovered && !pen_machine_.config().enabled && d < best_v_dist) {
+                    best_v_dist = d;
+                    hover_vert = static_cast<int32_t>(vi);
+                }
+                const bool is_vsel = (static_cast<int32_t>(vi) == sel_.loft_vert_idx);
+                if (d < 12.0f || is_vsel) {
+                    dl->AddCircle(sc, is_vsel ? 8.5f : 7.0f, IM_COL32(255, 225, 90, 235), 14, 1.5f);
+                }
+                dl->AddCircleFilled(sc, is_vsel ? 6.0f : 4.8f,
+                                    is_vsel ? IM_COL32(255, 210, 48, 255) : IM_COL32(115, 225, 255, 245));
+                dl->AddCircle(sc, is_vsel ? 6.0f : 4.8f, IM_COL32(14, 18, 24, 240), 14, 1.2f);
+            }
+        }
+    }
+
+    auto apply_ray_drag = [&](int32_t st_idx, int32_t v_idx) {
+        if (st_idx < 0 || static_cast<size_t>(st_idx) >= op->tube_loft_stations.size()) return;
+        auto& st = op->tube_loft_stations[static_cast<size_t>(st_idx)];
+        if (v_idx < 0 || static_cast<size_t>(v_idx) >= st.verts.size()) return;
+        const StudioRay ray = screen_ray(cam_view, vp, mio.MousePos.x, mio.MousePos.y);
+        const float denom = dot_v(ray.d, loft_drag_plane_n_);
+        if (std::abs(denom) < 1e-6f) return;
+        const std::array<float, 3> delta_o{
+            loft_drag_frame_.pos_world[0] - ray.o[0],
+            loft_drag_frame_.pos_world[1] - ray.o[1],
+            loft_drag_frame_.pos_world[2] - ray.o[2],
+        };
+        const float t_hit = dot_v(delta_o, loft_drag_plane_n_) / denom;
+        if (!(t_hit > 0.0f && std::isfinite(t_hit))) return;
+        const std::array<float, 3> rel{
+            ray.o[0] + ray.d[0] * t_hit - loft_drag_frame_.pos_world[0],
+            ray.o[1] + ray.d[1] * t_hit - loft_drag_frame_.pos_world[1],
+            ray.o[2] + ray.d[2] * t_hit - loft_drag_frame_.pos_world[2],
+        };
+        const float rx = std::max(0.05f, loft_drag_frame_.radius_mm * st.scale_x);
+        const float ry = std::max(0.05f, loft_drag_frame_.radius_mm * st.scale_y);
+        st.verts[static_cast<size_t>(v_idx)][0] = std::clamp(dot_v(rel, loft_drag_frame_.normal_world) / rx, -6.0f, 6.0f);
+        st.verts[static_cast<size_t>(v_idx)][1] = std::clamp(dot_v(rel, loft_drag_frame_.binormal_world) / ry, -6.0f, 6.0f);
+        sync_document_to_engine("", false, false);
+        camera_dirty_ = true;
+    };
+
+    if (loft_vert_dragging_) {
+        if (!ImGui::IsMouseDown(ImGuiMouseButton_Left) ||
+            loft_press_station_ < 0 || static_cast<size_t>(loft_press_station_) >= op->tube_loft_stations.size()) {
+            history_.commit_drag(doc_, sel_);
+            loft_vert_dragging_ = false;
+            loft_press_station_ = -1;
+            loft_press_vert_ = -1;
+            camera_dirty_ = true;
+        } else if (std::abs(mio.MouseDelta.x) > 0.1f || std::abs(mio.MouseDelta.y) > 0.1f) {
+            apply_ray_drag(loft_press_station_, loft_press_vert_);
+        }
+        return true;
+    }
+
+    if (loft_vert_press_armed_) {
+        if (!ImGui::IsMouseDown(ImGuiMouseButton_Left) ||
+            loft_press_station_ < 0 || static_cast<size_t>(loft_press_station_) >= op->tube_loft_stations.size()) {
+            loft_vert_press_armed_ = false;
+            loft_press_station_ = -1;
+            loft_press_vert_ = -1;
+        } else if (std::hypot(mio.MousePos.x - loft_press_pos_.x, mio.MousePos.y - loft_press_pos_.y) >= 4.0f) {
+            loft_vert_dragging_ = true;
+            loft_vert_press_armed_ = false;
+            history_.begin_drag("Drag Loft Section Vertex", doc_, sel_);
+            apply_ray_drag(loft_press_station_, loft_press_vert_);
+        }
+        return true;
+    }
+
+    if (viewport_hovered && !gizmo_busy && !pen_machine_.config().enabled && ImGui::IsMouseClicked(ImGuiMouseButton_Left)) {
+        if (full_sections && hover_vert >= 0 && sel_.loft_station_idx >= 0 &&
+            static_cast<size_t>(sel_.loft_station_idx) < n_st && st_frame_ok[static_cast<size_t>(sel_.loft_station_idx)]) {
+            sel_.loft_vert_idx = hover_vert;
+            camera_dirty_ = true;
+            if (!mio.KeyShift && !mio.KeyAlt && !mio.KeyCtrl) {
+                loft_drag_frame_ = st_frames[static_cast<size_t>(sel_.loft_station_idx)];
+                const StudioRay ray0 = screen_ray(cam_view, vp, mio.MousePos.x, mio.MousePos.y);
+                loft_drag_plane_n_ = (std::abs(dot_v(ray0.d, loft_drag_frame_.tangent_world)) >= 0.08f)
+                                         ? loft_drag_frame_.tangent_world
+                                         : cam_view.forward;
+                loft_vert_press_armed_ = true;
+                loft_press_station_ = sel_.loft_station_idx;
+                loft_press_vert_ = hover_vert;
+                loft_press_pos_ = mio.MousePos;
+                last_status_ = "Loft S" + std::to_string(sel_.loft_station_idx) + " v" + std::to_string(hover_vert);
+            }
+            return true;
+        }
+
+        if (hover_station_rim >= 0 && !mio.KeyCtrl && !mio.KeyShift && !mio.KeyAlt) {
+            set_selected_loft_station(hover_station_rim);
+            last_status_ = "Loft Station S" + std::to_string(hover_station_rim);
+            return true;
+        }
+
+        if (full_sections && mio.KeyCtrl && !mio.KeyShift && !mio.KeyAlt) {
+            // 1) Ctrl+Click near active station contour edge -> insert vertex on active station
+            if (sel_.loft_station_idx >= 0 && static_cast<size_t>(sel_.loft_station_idx) < n_st &&
+                st_frame_ok[static_cast<size_t>(sel_.loft_station_idx)]) {
+                auto& st = op->tube_loft_stations[static_cast<size_t>(sel_.loft_station_idx)];
+                if (st.verts.size() >= 3u && st.verts.size() < doc::kMaxLoftVerts) {
+                    const auto& wf = st_frames[static_cast<size_t>(sel_.loft_station_idx)];
+                    int32_t best_edge = -1;
+                    float best_et = 0.5f;
+                    float best_ed = 14.0f;
+                    for (size_t vi = 0u; vi < st.verts.size(); ++vi) {
+                        const size_t vj = (vi + 1u) % st.verts.size();
+                        const auto& pa = st.verts[vi];
+                        const auto& pb = st.verts[vj];
+                        const std::array<float, 3> wa{
+                            wf.pos_world[0] + wf.normal_world[0] * (pa[0] * active_rx) + wf.binormal_world[0] * (pa[1] * active_ry),
+                            wf.pos_world[1] + wf.normal_world[1] * (pa[0] * active_rx) + wf.binormal_world[1] * (pa[1] * active_ry),
+                            wf.pos_world[2] + wf.normal_world[2] * (pa[0] * active_rx) + wf.binormal_world[2] * (pa[1] * active_ry),
+                        };
+                        const std::array<float, 3> wb{
+                            wf.pos_world[0] + wf.normal_world[0] * (pb[0] * active_rx) + wf.binormal_world[0] * (pb[1] * active_ry),
+                            wf.pos_world[1] + wf.normal_world[1] * (pb[0] * active_rx) + wf.binormal_world[1] * (pb[1] * active_ry),
+                            wf.pos_world[2] + wf.normal_world[2] * (pb[0] * active_rx) + wf.binormal_world[2] * (pb[1] * active_ry),
+                        };
+                        ImVec2 sa{}, sb{};
+                        if (project_world_to_screen(cam_view, vp, wa, sa) &&
+                            project_world_to_screen(cam_view, vp, wb, sb)) {
+                            float ft = 0.5f;
+                            const float ed = seg_dist_px(mio.MousePos, sa, sb, ft);
+                            if (ed < best_ed) {
+                                best_ed = ed;
+                                best_edge = static_cast<int32_t>(vi);
+                                best_et = ft;
+                            }
+                        }
+                    }
+                    if (best_edge >= 0) {
+                        const size_t i0 = static_cast<size_t>(best_edge);
+                        const size_t i1 = (i0 + 1u) % st.verts.size();
+                        const auto& pa = st.verts[i0];
+                        const auto& pb = st.verts[i1];
+                        const std::array<float, 3> nv{
+                            pa[0] + (pb[0] - pa[0]) * best_et,
+                            pa[1] + (pb[1] - pa[1]) * best_et,
+                            pa[2] + (pb[2] - pa[2]) * best_et,
+                        };
+                        st.verts.insert(st.verts.begin() + static_cast<ptrdiff_t>(i0 + 1u), nv);
+                        sel_.loft_vert_idx = static_cast<int32_t>(i0 + 1u);
+                        sync_document_to_engine("Ctrl+Click Insert Loft Vertex", true, false);
+                        return true;
+                    }
+                }
+            }
+
+            // 2) Ctrl+Click along spine -> insert new interpolated Loft station at closest spine u
+            std::vector<doc::EvaluatedTubeWorldFrame> smp;
+            if (doc::sample_tube_spine_world(doc_, sel_.object_id, *op, 12u, smp) && smp.size() >= 2u &&
+                op->tube_loft_stations.size() < doc::kMaxLoftStations) {
+                float best_d = 1.0e9f;
+                float best_u = 0.5f;
+                for (size_t i = 0u; i + 1u < smp.size(); ++i) {
+                    ImVec2 sa{}, sb{};
+                    if (project_world_to_screen(cam_view, vp, smp[i].pos_world, sa) &&
+                        project_world_to_screen(cam_view, vp, smp[i + 1u].pos_world, sb)) {
+                        float ft = 0.5f;
+                        const float d = seg_dist_px(mio.MousePos, sa, sb, ft);
+                        if (d < best_d) {
+                            best_d = d;
+                            best_u = smp[i].u + (smp[i + 1u].u - smp[i].u) * ft;
+                        }
+                    }
+                }
+                const int32_t new_st = doc::insert_loft_station_sorted(*op, best_u);
+                if (new_st >= 0) {
+                    sel_.loft_station_idx = new_st;
+                    sel_.loft_vert_idx = -1;
+                    sync_document_to_engine("Ctrl+Click Add Loft Section", true, false);
+                    last_status_ = "Inserted Loft S" + std::to_string(new_st);
+                    return true;
+                }
+            }
+        }
+    }
+    return false;
 }
 
 bool StudioApp::draw_ruler_and_bounds_overlay(ImDrawList* dl,
@@ -7720,64 +9790,134 @@ void StudioApp::draw_contour_inspector(doc::CsgOpNode& op) {
         if (ImGui::IsItemDeactivatedAfterEdit()) history_.commit_drag(doc_, sel_);
     } else if (op.type == "bpoly") {
         auto verts = parse_bpoly_ui(op);
-        ImGui::TextColored(ImVec4(0.95f, 0.78f, 0.36f, 1.0f), "BPoly Contour + v_r (%zu pts)", verts.size());
+        ImGui::TextColored(ImVec4(0.95f, 0.78f, 0.36f, 1.0f), "BPoly Shape & Spline (%zu pts)", verts.size());
+        {
+            float ext_z = op.transform.s[2] * 2.0f;
+            if (ImGui::DragFloat("Size Z (Extrude)##bpextz", &ext_z, 0.25f, 0.1f, 2000.0f, "%.2f")) {
+                op.transform.s[2] = std::clamp(0.5f * ext_z, 0.05f, 1000.0f);
+                sync_document_to_engine("", false, false);
+            }
+            if (ImGui::IsItemActivated()) history_.begin_drag("BPoly Size Z", doc_, sel_);
+            if (ImGui::IsItemDeactivatedAfterEdit()) history_.commit_drag(doc_, sel_);
+        }
+        {
+            const bool whole_bp = (sel_.bpoly_vert_idx < 0);
+            if (whole_bp) ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.851f, 0.498f, 0.141f, 1.0f));
+            if (ImGui::SmallButton("Whole Op##bpwhole")) {
+                sel_.bpoly_vert_idx = -1;
+                camera_dirty_ = true;
+            }
+            if (whole_bp) ImGui::PopStyleColor();
+            annotate_ui_item("Whole BPoly Shape", "Select Whole Shape gizmo (-1)", whole_bp ? "toggle_active" : "button");
+        }
+        ImGui::SameLine(0.0f, 3.0f);
         if (ImGui::SmallButton("+Vert")) {
             if (verts.size() >= 3u) {
-                const size_t i0 = static_cast<size_t>(std::clamp(bpoly_vert_idx_, 0, int(verts.size()) - 1));
+                const size_t i0 = (sel_.bpoly_vert_idx >= 0)
+                    ? static_cast<size_t>(std::clamp(sel_.bpoly_vert_idx, 0, int(verts.size()) - 1))
+                    : (verts.size() - 1u);
                 const size_t i1 = (i0 + 1u) % verts.size();
-                verts.insert(verts.begin() + static_cast<ptrdiff_t>(i0 + 1u), BPolyVertUI{
-                    0.5f * (verts[i0].x + verts[i1].x),
-                    0.5f * (verts[i0].y + verts[i1].y),
-                    0.0f, 0.5f * (verts[i0].r + verts[i1].r)});
-                bpoly_vert_idx_ = static_cast<int32_t>(i0 + 1u);
+                BPolyVertUI nv{};
+                nv.x = 0.5f * (verts[i0].x + verts[i1].x);
+                nv.y = 0.5f * (verts[i0].y + verts[i1].y);
+                nv.r = 0.5f * (verts[i0].r + verts[i1].r);
+                nv.smooth = (verts[i0].smooth && verts[i1].smooth);
+                verts.insert(verts.begin() + static_cast<ptrdiff_t>(i0 + 1u), nv);
+                sel_.bpoly_vert_idx = static_cast<int32_t>(i0 + 1u);
                 write_bpoly_ui(op, verts);
                 sync_document_to_engine("Add BPoly Vertex", true, false);
             }
         }
         ImGui::SameLine(0.0f, 3.0f);
-        ImGui::BeginDisabled(verts.size() <= 3u);
-        if (ImGui::SmallButton("-Vert") && verts.size() > 3u) {
-            const size_t i0 = static_cast<size_t>(std::clamp(bpoly_vert_idx_, 0, int(verts.size()) - 1));
+        ImGui::BeginDisabled(verts.size() <= 3u || sel_.bpoly_vert_idx < 0);
+        if (ImGui::SmallButton("-Vert") && verts.size() > 3u && sel_.bpoly_vert_idx >= 0) {
+            const size_t i0 = static_cast<size_t>(std::clamp(sel_.bpoly_vert_idx, 0, int(verts.size()) - 1));
             verts.erase(verts.begin() + static_cast<ptrdiff_t>(i0));
-            bpoly_vert_idx_ = std::clamp(bpoly_vert_idx_, 0, int32_t(verts.size()) - 1);
+            sel_.bpoly_vert_idx = std::clamp(sel_.bpoly_vert_idx, 0, int32_t(verts.size()) - 1);
             write_bpoly_ui(op, verts);
             sync_document_to_engine("Delete BPoly Vertex", true, false);
         }
         ImGui::EndDisabled();
         ImGui::SameLine(0.0f, 3.0f);
+        if (ImGui::SmallButton("All Smooth")) {
+            for (auto& vt : verts) vt.smooth = true;
+            write_bpoly_ui(op, verts);
+            sync_document_to_engine("BPoly All Smooth", true, false);
+        }
+        ImGui::SameLine(0.0f, 3.0f);
+        if (ImGui::SmallButton("Sharp")) {
+            for (auto& vt : verts) {
+                vt.smooth = false;
+                vt.hin_x = vt.hin_y = vt.hout_x = vt.hout_y = 0.0f;
+            }
+            write_bpoly_ui(op, verts);
+            sync_document_to_engine("BPoly All Sharp", true, false);
+        }
         if (ImGui::SmallButton("C-Bracket")) {
             verts = {{-9,-9,0,1.2f}, {9,-9,0,1.2f}, {9,-3,0,0.4f}, {0,-3,0,1.0f}, {0,3,0,1.0f}, {9,3,0,0.4f}, {9,9,0,1.2f}, {-9,9,0,1.2f}};
-            bpoly_vert_idx_ = 0;
+            sel_.bpoly_vert_idx = -1;
             write_bpoly_ui(op, verts);
             sync_document_to_engine("BPoly C-Bracket", true, false);
         }
         if (!verts.empty()) {
-            bpoly_vert_idx_ = std::clamp(bpoly_vert_idx_, 0, int32_t(verts.size()) - 1);
+            if (sel_.bpoly_vert_idx >= static_cast<int32_t>(verts.size())) {
+                sel_.bpoly_vert_idx = static_cast<int32_t>(verts.size()) - 1;
+            }
             for (size_t i = 0; i < verts.size(); ++i) {
                 if (i > 0 && (i % 5u) != 0u) ImGui::SameLine(0.0f, 3.0f);
                 char b[16]{};
                 std::snprintf(b, sizeof(b), "v%zu", i);
-                const bool cur = (static_cast<int32_t>(i) == bpoly_vert_idx_);
+                const bool cur = (static_cast<int32_t>(i) == sel_.bpoly_vert_idx);
                 if (cur) ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.30f, 0.56f, 0.99f, 1.0f));
-                if (ImGui::SmallButton(b)) bpoly_vert_idx_ = static_cast<int32_t>(i);
+                if (ImGui::SmallButton(b)) {
+                    sel_.bpoly_vert_idx = static_cast<int32_t>(i);
+                    camera_dirty_ = true;
+                }
                 if (cur) ImGui::PopStyleColor();
             }
-            auto& vt = verts[static_cast<size_t>(bpoly_vert_idx_)];
-            bool chg = false;
-            float xy[2]{vt.x, vt.y};
-            if (ImGui::DragFloat2("Vert XY##bpvxy", xy, 0.1f, -500.0f, 500.0f, "%.2f")) {
-                vt.x = xy[0]; vt.y = xy[1]; chg = true;
-            }
-            if (ImGui::IsItemActivated()) history_.begin_drag("Edit BPoly XY", doc_, sel_);
-            if (ImGui::IsItemDeactivatedAfterEdit()) history_.commit_drag(doc_, sel_);
-            if (ImGui::DragFloat("Fillet v_r##bpvr", &vt.r, 0.05f, 0.0f, 200.0f, "%.2f")) {
-                vt.r = std::max(0.0f, vt.r); chg = true;
-            }
-            if (ImGui::IsItemActivated()) history_.begin_drag("Edit BPoly v_r", doc_, sel_);
-            if (ImGui::IsItemDeactivatedAfterEdit()) history_.commit_drag(doc_, sel_);
-            if (chg) {
-                write_bpoly_ui(op, verts);
-                sync_document_to_engine("", false, false);
+            if (sel_.bpoly_vert_idx >= 0 && static_cast<size_t>(sel_.bpoly_vert_idx) < verts.size()) {
+                auto& vt = verts[static_cast<size_t>(sel_.bpoly_vert_idx)];
+                bool chg = false;
+                float xy[2]{vt.x, vt.y};
+                if (ImGui::DragFloat2("Vert XY##bpvxy", xy, 0.1f, -500.0f, 500.0f, "%.2f")) {
+                    vt.x = xy[0]; vt.y = xy[1]; chg = true;
+                }
+                if (ImGui::IsItemActivated()) history_.begin_drag("Edit BPoly XY", doc_, sel_);
+                if (ImGui::IsItemDeactivatedAfterEdit()) history_.commit_drag(doc_, sel_);
+                if (ImGui::Checkbox("Smooth Spline Corner##bpsm", &vt.smooth)) {
+                    write_bpoly_ui(op, verts);
+                    sync_document_to_engine("BPoly Smooth Corner", true, false);
+                }
+                if (ImGui::DragFloat("Fillet v_r##bpvr", &vt.r, 0.05f, 0.0f, 200.0f, "%.2f")) {
+                    vt.r = std::max(0.0f, vt.r); chg = true;
+                }
+                if (ImGui::IsItemActivated()) history_.begin_drag("Edit BPoly v_r", doc_, sel_);
+                if (ImGui::IsItemDeactivatedAfterEdit()) history_.commit_drag(doc_, sel_);
+                if (vt.smooth) {
+                    float hin[2]{vt.hin_x, vt.hin_y};
+                    float hout[2]{vt.hout_x, vt.hout_y};
+                    if (ImGui::DragFloat2("Handle In##bphin", hin, 0.1f, -250.0f, 250.0f, "%.2f")) {
+                        vt.hin_x = hin[0]; vt.hin_y = hin[1]; chg = true;
+                    }
+                    if (ImGui::IsItemActivated()) history_.begin_drag("BPoly Handle In", doc_, sel_);
+                    if (ImGui::IsItemDeactivatedAfterEdit()) history_.commit_drag(doc_, sel_);
+                    if (ImGui::DragFloat2("Handle Out##bphout", hout, 0.1f, -250.0f, 250.0f, "%.2f")) {
+                        vt.hout_x = hout[0]; vt.hout_y = hout[1]; chg = true;
+                    }
+                    if (ImGui::IsItemActivated()) history_.begin_drag("BPoly Handle Out", doc_, sel_);
+                    if (ImGui::IsItemDeactivatedAfterEdit()) history_.commit_drag(doc_, sel_);
+                    if (ImGui::SmallButton("Auto Tangent##bpautoh")) {
+                        vt.hin_x = vt.hin_y = vt.hout_x = vt.hout_y = 0.0f;
+                        write_bpoly_ui(op, verts);
+                        sync_document_to_engine("BPoly Auto Tangent", true, false);
+                    }
+                }
+                if (chg) {
+                    write_bpoly_ui(op, verts);
+                    sync_document_to_engine("", false, false);
+                }
+            } else {
+                ImGui::TextDisabled("Whole Shape (-1) active. Click a dot or v#; Ctrl+Click edge inserts.");
             }
         }
     }
@@ -8420,75 +10560,102 @@ void StudioApp::draw_inspector_panel(float body_h) {
     const ImVec4 blue_act(0.227f, 0.494f, 0.941f, 1.0f);
 
     if (auto* obj = doc::find_object(doc_, sel_.object_id)) {
+        const auto obj_roots = doc::filter_object_selection_roots(
+            doc_, !sel_.selected_object_ids.empty() ? sel_.selected_object_ids : std::vector<uint32_t>{obj->id});
+        const doc::GroupDef* hdr_grp = !obj->is_folder() ? doc::find_group_by_cid(doc_, obj->cid) : nullptr;
+        const auto op_roots = (sel_.shape_mode && hdr_grp)
+            ? doc::filter_op_selection_roots(*hdr_grp, !sel_.selected_op_ids.empty() ? sel_.selected_op_ids : std::vector<uint32_t>{sel_.op_id})
+            : std::vector<uint32_t>{};
+        const size_t multi_count = sel_.shape_mode ? op_roots.size() : obj_roots.size();
+        const bool is_multi_sel = (multi_count > 1u);
+        const bool is_folder_sel = !is_multi_sel && obj->is_folder();
+
         const float hdr_x0 = ImGui::GetCursorPosX();
         const float avail_w = std::max(120.0f, ImGui::GetContentRegionAvail().x);
         const float sp = ImGui::GetStyle().ItemSpacing.x;
 
-        // Compact 38px Header: UTF-8 Safe Object Name + Array Tag + World/Shape Pill + Res/LOD Popup
+        // Compact Header: Multi-selection / Folder Pivot / Object Name + World/Shape Pill + Res/LOD
         {
-            const std::string obj_short = truncate_utf8(obj->name, 18);
             ImGui::AlignTextToFramePadding();
-            ImGui::TextColored(ImVec4(0.92f, 0.94f, 0.97f, 1.0f), "%s", obj_short.c_str());
-            if (ImGui::IsItemHovered()) {
-                ImGui::SetTooltip("Object: %s (id=%u, cid=%u)\nEffective LOD scale: %.2fx",
-                                  obj->name.c_str(), obj->id, obj->cid, effective_lod_scale());
+            if (is_multi_sel) {
+                ImGui::TextColored(amber_act, "Multi-selection (%zu %s)",
+                                   multi_count, sel_.shape_mode ? "ops" : "items");
+            } else if (is_folder_sel) {
+                const std::string fld_short = truncate_utf8(obj->name, 14);
+                ImGui::TextColored(ImVec4(0.95f, 0.78f, 0.38f, 1.0f), "[F] %s", fld_short.c_str());
+            } else {
+                const std::string obj_short = truncate_utf8(obj->name, 18);
+                ImGui::TextColored(ImVec4(0.92f, 0.94f, 0.97f, 1.0f), "%s", obj_short.c_str());
+                if (ImGui::IsItemHovered()) {
+                    ImGui::SetTooltip("Object: %s (id=%u, cid=%u)\nEffective LOD scale: %.2fx",
+                                      obj->name.c_str(), obj->id, obj->cid, effective_lod_scale());
+                }
+                if (last_picked_array_index_ > 0u) {
+                    ImGui::SameLine(0.0f, 4.0f);
+                    ImGui::TextColored(ImVec4(0.45f, 0.85f, 1.0f, 1.0f), "[#%u]", last_picked_array_index_);
+                }
             }
-            if (last_picked_array_index_ > 0u) {
-                ImGui::SameLine(0.0f, 4.0f);
-                ImGui::TextColored(ImVec4(0.45f, 0.85f, 1.0f, 1.0f), "[#%u]", last_picked_array_index_);
+            if (!is_folder_sel) {
+                const float mode_w = 56.0f;
+                const float mx = hdr_x0 + std::max(0.0f, avail_w - mode_w);
+                ImGui::SameLine();
+                if (mx > ImGui::GetCursorPosX()) ImGui::SetCursorPosX(mx);
+                ImGui::PushStyleColor(ImGuiCol_Button, sel_.shape_mode ? amber_act : ImVec4(0.180f, 0.340f, 0.540f, 1.0f));
+                if (ImGui::Button(sel_.shape_mode ? "SHAPE##ih" : "WORLD##ih", ImVec2(mode_w, 19.0f))) {
+                    toggle_shape_mode();
+                }
+                ImGui::PopStyleColor();
+                if (ImGui::IsItemHovered()) ImGui::SetTooltip("Switch World / Shape mode (Tab)");
             }
-            const float mode_w = 56.0f;
-            const float mx = hdr_x0 + std::max(0.0f, avail_w - mode_w);
-            ImGui::SameLine();
-            if (mx > ImGui::GetCursorPosX()) ImGui::SetCursorPosX(mx);
-            ImGui::PushStyleColor(ImGuiCol_Button, sel_.shape_mode ? amber_act : ImVec4(0.180f, 0.340f, 0.540f, 1.0f));
-            if (ImGui::Button(sel_.shape_mode ? "SHAPE##ih" : "WORLD##ih", ImVec2(mode_w, 19.0f))) {
-                toggle_shape_mode();
-            }
-            ImGui::PopStyleColor();
-            if (ImGui::IsItemHovered()) ImGui::SetTooltip("Switch World / Shape mode (Tab)");
 
-            const float lod_bw = 54.0f;
-            const float res_w = std::max(60.0f, avail_w - lod_bw - sp);
-            int res_val = static_cast<int>(obj->res);
-            ImGui::SetNextItemWidth(res_w);
-            if (ImGui::SliderInt("##ObjRes", &res_val, 16, 128, "Res %d")) {
-                obj->res = static_cast<uint32_t>(res_val);
-                camera_dirty_ = true;
-            }
-            {
-                char rv[24];
-                std::snprintf(rv, sizeof(rv), "%u", obj->res);
-                annotate_ui_item("Object Resolution", "Object SDF voxel resolution (16..128)", "slider_int", rv, nullptr, obj->id);
-            }
-            if (ImGui::IsItemActivated()) history_.begin_drag("Object Res", doc_, sel_);
-            if (ImGui::IsItemDeactivatedAfterEdit()) history_.commit_drag(doc_, sel_);
-            ImGui::SameLine(0.0f, sp);
-            if (ImGui::Button("LOD v##LodPopBtn", ImVec2(lod_bw, 19.0f))) {
-                ImGui::OpenPopup("##InspectorLodPopup");
-            }
-            annotate_ui_item("LOD Settings", "Open Object Res & LOD Settings popup", "button");
-            if (ImGui::IsItemHovered()) {
-                ImGui::SetTooltip("LOD Settings | Effective scale: %.2fx", effective_lod_scale());
-            }
-            if (ImGui::BeginPopup("##InspectorLodPopup")) {
-                ImGui::TextDisabled("Object Res & LOD Settings");
-                ImGui::Separator();
-                ImGui::Checkbox("Res drives LOD scale", &res_drives_lod_);
-                ImGui::Text("Effective LOD scale: %.2fx", effective_lod_scale());
-                ImGui::Separator();
-                auto rpre = [&](const char* l, uint32_t rv) {
-                    if (ImGui::SmallButton(l)) {
-                        history_.begin_drag("Object Res Preset", doc_, sel_);
-                        obj->res = rv;
-                        history_.commit_drag(doc_, sel_);
-                        camera_dirty_ = true;
-                    }
-                };
-                rpre("r64", 64u); ImGui::SameLine();
-                rpre("r96", 96u); ImGui::SameLine();
-                rpre("r128", 128u);
-                ImGui::EndPopup();
+            if (is_folder_sel) {
+                const float bw2 = std::max(50.0f, (avail_w - sp) * 0.5f);
+                if (ImGui::Button("Center Pivot", ImVec2(bw2, 19.0f))) center_selected_folder_pivot();
+                ImGui::SameLine(0.0f, sp);
+                if (ImGui::Button("Ungroup", ImVec2(bw2, 19.0f))) ungroup_selected_folder();
+            } else {
+                const float lod_bw = 54.0f;
+                const float res_w = std::max(60.0f, avail_w - lod_bw - sp);
+                int res_val = static_cast<int>(obj->res);
+                ImGui::SetNextItemWidth(res_w);
+                if (ImGui::SliderInt("##ObjRes", &res_val, 16, 128, "Res %d")) {
+                    obj->res = static_cast<uint32_t>(res_val);
+                    camera_dirty_ = true;
+                }
+                {
+                    char rv[24];
+                    std::snprintf(rv, sizeof(rv), "%u", obj->res);
+                    annotate_ui_item("Object Resolution", "Object SDF voxel resolution (16..128)", "slider_int", rv, nullptr, obj->id);
+                }
+                if (ImGui::IsItemActivated()) history_.begin_drag("Object Res", doc_, sel_);
+                if (ImGui::IsItemDeactivatedAfterEdit()) history_.commit_drag(doc_, sel_);
+                ImGui::SameLine(0.0f, sp);
+                if (ImGui::Button("LOD v##LodPopBtn", ImVec2(lod_bw, 19.0f))) {
+                    ImGui::OpenPopup("##InspectorLodPopup");
+                }
+                annotate_ui_item("LOD Settings", "Open Object Res & LOD Settings popup", "button");
+                if (ImGui::IsItemHovered()) {
+                    ImGui::SetTooltip("LOD Settings | Effective scale: %.2fx", effective_lod_scale());
+                }
+                if (ImGui::BeginPopup("##InspectorLodPopup")) {
+                    ImGui::TextDisabled("Object Res & LOD Settings");
+                    ImGui::Separator();
+                    ImGui::Checkbox("Res drives LOD scale", &res_drives_lod_);
+                    ImGui::Text("Effective LOD scale: %.2fx", effective_lod_scale());
+                    ImGui::Separator();
+                    auto rpre = [&](const char* l, uint32_t rv) {
+                        if (ImGui::SmallButton(l)) {
+                            history_.begin_drag("Object Res Preset", doc_, sel_);
+                            obj->res = rv;
+                            history_.commit_drag(doc_, sel_);
+                            camera_dirty_ = true;
+                        }
+                    };
+                    rpre("r64", 64u); ImGui::SameLine();
+                    rpre("r96", 96u); ImGui::SameLine();
+                    rpre("r128", 128u);
+                    ImGui::EndPopup();
+                }
             }
         }
 
@@ -8510,21 +10677,93 @@ void StudioApp::draw_inspector_panel(float body_h) {
             mtab_btn("Shader", RightModelTab::Shader);
         }
 
-        if (right_model_tab_ == RightModelTab::Shape && !sel_.shape_mode) {
+        if (is_folder_sel && (right_model_tab_ == RightModelTab::Shape || right_model_tab_ == RightModelTab::Shader)) {
             ImGui::Separator();
-            ImGui::TextDisabled("World/Object mode active.");
-            if (ImGui::Button("Enter Shape Mode (Tab)", ImVec2(-1.0f, 24.0f))) {
+            ImGui::TextWrapped("Folder Pivot groups child objects (UniformOnly scale). Select a child object in Scene to edit Shape / Shader, or switch to Transform+.");
+        } else if (right_model_tab_ == RightModelTab::Shape && !sel_.shape_mode) {
+            ImGui::Separator();
+            ImGui::TextDisabled(is_multi_sel ? "Multi-selection World mode active." : "World/Object mode active.");
+            if (!is_multi_sel && ImGui::Button("Enter Shape Mode (Tab)", ImVec2(-1.0f, 24.0f))) {
                 set_shape_mode(true);
             }
         }
 
         if (right_model_tab_ == RightModelTab::Transform) {
-            draw_live_transform_fields(obj->transform, true, "ObjTr", "Object Transform",
-                                       &obj->has_t, &obj->has_r, &obj->has_s, obj->id, 0u);
-            draw_array_inspector(obj->array, obj->has_array, true, obj->id, "ObjArr");
+            if (is_multi_sel) {
+                ImGui::Separator();
+                ImGui::TextColored(amber_act, "Batch Transform (Delta)");
+                ImGui::SetNextItemWidth(-1.0f);
+                const bool mv_chg = ImGui::DragFloat3("Move (mm)##md_t", multi_delta_t_.data(), 0.25f, -500.0f, 500.0f, "%.2f");
+                if (ImGui::IsItemActivated()) {
+                    history_.begin_drag("Batch Move", doc_, sel_);
+                    multi_delta_base_doc_ = doc_;
+                    multi_delta_active_ = true;
+                }
+                if (mv_chg && multi_delta_active_) {
+                    doc_ = multi_delta_base_doc_;
+                    apply_selection_world_translation(doc_, sel_, multi_delta_t_);
+                    sync_document_to_engine("", false, false);
+                }
+                if (ImGui::IsItemDeactivatedAfterEdit()) {
+                    if (multi_delta_active_) history_.commit_drag(doc_, sel_);
+                    multi_delta_active_ = false;
+                    multi_delta_t_ = {0.0f, 0.0f, 0.0f};
+                }
+
+                ImGui::SetNextItemWidth(-1.0f);
+                const bool rt_chg = ImGui::DragFloat3("Rotate (deg)##md_r", multi_delta_r_deg_.data(), 0.5f, -360.0f, 360.0f, "%.1f");
+                if (ImGui::IsItemActivated()) {
+                    history_.begin_drag("Batch Rotate", doc_, sel_);
+                    multi_delta_base_doc_ = doc_;
+                    multi_delta_active_ = true;
+                }
+                if (rt_chg && multi_delta_active_) {
+                    doc_ = multi_delta_base_doc_;
+                    const GizmoFrame gf = compute_selection_world_frame(multi_delta_base_doc_, sel_, GizmoSpace::World, gizmo_.pivot_mode());
+                    constexpr float kD2R = 3.14159265358979323846f / 180.0f;
+                    const std::array<std::array<float, 3>, 3> axes{{{1,0,0},{0,1,0},{0,0,1}}};
+                    for (int ax = 0; ax < 3; ++ax) {
+                        if (std::abs(multi_delta_r_deg_[ax]) > 1e-4f) {
+                            apply_selection_world_rotation(doc_, sel_, axes[ax], multi_delta_r_deg_[ax] * kD2R, &gf.origin_world);
+                        }
+                    }
+                    sync_document_to_engine("", false, false);
+                }
+                if (ImGui::IsItemDeactivatedAfterEdit()) {
+                    if (multi_delta_active_) history_.commit_drag(doc_, sel_);
+                    multi_delta_active_ = false;
+                    multi_delta_r_deg_ = {0.0f, 0.0f, 0.0f};
+                }
+
+                ImGui::SetNextItemWidth(-1.0f);
+                const bool sc_chg = ImGui::DragFloat("Scale##md_s", &multi_delta_s_, 0.01f, 0.05f, 10.0f, "%.3fx");
+                if (ImGui::IsItemActivated()) {
+                    history_.begin_drag("Batch Scale", doc_, sel_);
+                    multi_delta_base_doc_ = doc_;
+                    multi_delta_active_ = true;
+                }
+                if (sc_chg && multi_delta_active_) {
+                    doc_ = multi_delta_base_doc_;
+                    const GizmoFrame gf = compute_selection_world_frame(multi_delta_base_doc_, sel_, GizmoSpace::World, gizmo_.pivot_mode());
+                    apply_selection_axis_scale(doc_, sel_, -1, std::max(0.05f, multi_delta_s_), &gf.origin_world);
+                    sync_document_to_engine("", false, false);
+                }
+                if (ImGui::IsItemDeactivatedAfterEdit()) {
+                    if (multi_delta_active_) history_.commit_drag(doc_, sel_);
+                    multi_delta_active_ = false;
+                    multi_delta_s_ = 1.0f;
+                }
+            } else {
+                draw_live_transform_fields(obj->transform, true, "ObjTr",
+                                           is_folder_sel ? "Folder Pivot (UniformOnly)" : (obj->parent_id != 0u ? "Object Transform (Local)" : "Object Transform"),
+                                           &obj->has_t, &obj->has_r, &obj->has_s, obj->id, 0u);
+                if (!is_folder_sel) {
+                    draw_array_inspector(obj->array, obj->has_array, true, obj->id, "ObjArr");
+                }
+            }
         }
 
-        if (sel_.shape_mode) {
+        if (sel_.shape_mode && !is_multi_sel && !is_folder_sel) {
             if (auto* grp = doc::find_group_by_cid(doc_, obj->cid)) {
                 if (auto* op = doc::find_op_recursive(grp->ops, sel_.op_id)) {
                     const ImTextureID atlas = host_.icon_atlas_texture_id();
@@ -8974,18 +11213,25 @@ void StudioApp::draw_inspector_panel(float body_h) {
                 if (ImGui::Button("Snap 90 (N)", ImVec2(bw2, 0.0f))) snap_selected_rotation_to_nearest_90();
                 ImGui::SameLine();
                 if (ImGui::Button("Reset Rot", ImVec2(bw2, 0.0f))) {
-                    doc::TransformTrs* tr = &obj->transform;
-                    bool mark_obj = true;
-                    if (sel_.shape_mode && sel_.op_id != 0) {
-                        if (auto* grp = doc::find_group_by_cid(doc_, obj->cid)) {
-                            if (auto* op = doc::find_op_recursive(grp->ops, sel_.op_id)) {
-                                tr = &op->transform;
-                                mark_obj = false;
+                    const std::array<float, 9> id_r{1.0f, 0.0f, 0.0f, 0.0f, 1.0f, 0.0f, 0.0f, 0.0f, 1.0f};
+                    if (sel_.shape_mode && hdr_grp) {
+                        auto reset_tree = [&](const auto& self_fn, doc::CsgOpNode& op) -> void {
+                            if (op.type == "group") { for (auto& ch : op.children) self_fn(self_fn, ch); return; }
+                            op.transform.r = id_r;
+                        };
+                        for (uint32_t oid : op_roots) {
+                            if (auto* op = doc::find_op_recursive(const_cast<std::vector<doc::CsgOpNode>&>(hdr_grp->ops), oid)) {
+                                reset_tree(reset_tree, *op);
+                            }
+                        }
+                    } else {
+                        for (uint32_t rid : obj_roots) {
+                            if (auto* ro = doc::find_object(doc_, rid)) {
+                                ro->transform.r = id_r;
+                                ro->has_r = false;
                             }
                         }
                     }
-                    tr->r = {1.0f, 0.0f, 0.0f, 0.0f, 1.0f, 0.0f, 0.0f, 0.0f, 1.0f};
-                    if (mark_obj) obj->has_r = false;
                     sync_document_to_engine("Reset Rotation", true, false);
                 }
                 if (ImGui::Button("Flip X", ImVec2(bw3, 0.0f))) flip_selected_axis(0); ImGui::SameLine();
@@ -9038,8 +11284,7 @@ void StudioApp::draw_inspector_panel(float body_h) {
                 if (ImGui::RadioButton("Z##refd", ref_dim_axis_ == 2)) ref_dim_axis_ = 2; ImGui::SameLine();
                 if (ImGui::SmallButton("Cur")) {
                     std::array<float, 3> bmin{}, bmax{};
-                    const bool single_op = sel_.shape_mode && (sel_.op_id != 0u);
-                    if (compute_isolated_bounds(doc_, sel_.object_id, sel_.op_id, single_op, bmin, bmax)) {
+                    if (compute_selection_world_bounds(doc_, sel_, bmin, bmax)) {
                         ref_dim_target_mm_ = std::max(0.1f, bmax[ref_dim_axis_] - bmin[ref_dim_axis_]);
                     }
                 }
@@ -9050,7 +11295,7 @@ void StudioApp::draw_inspector_panel(float body_h) {
             }
         } // RightModelTab::Transform
 
-        if (right_model_tab_ == RightModelTab::Shader) {
+        if (right_model_tab_ == RightModelTab::Shader && !is_folder_sel) {
             ImGui::Separator();
             if (ImGui::CollapsingHeader("Shader, Material & Palette (P5.4)", ImGuiTreeNodeFlags_DefaultOpen)) {
                 draw_material_shader_controls(obj, true);
@@ -9328,16 +11573,36 @@ bool StudioApp::tick_frame(
         const bool viewcube_consumed = draw_view_cube_and_handle_input(
             dl, cam_view, last_vp_rect_, hovered_vp);
         const bool is_path_render = (debug_view_ == sdf_engine::DebugView::PathRender);
-        const ImVec2 gm_pos = ImGui::GetIO().MousePos;
+        const ImGuiIO& gm_io = ImGui::GetIO();
+        const ImVec2 gm_pos = gm_io.MousePos;
         const bool mouse_in_vp = last_vp_rect_.contains(gm_pos.x, gm_pos.y);
         const bool any_popup_open_vp = ImGui::IsPopupOpen(nullptr, ImGuiPopupFlags_AnyPopup);
         const bool vp_click_or_hover = hovered_vp || (mouse_in_vp && !ImGui::IsAnyItemHovered());
+        const bool point_overlay_busy =
+            curve_pt_snap_dragging_ || curve_pt_free_dragging_ || curve_pt_press_armed_ ||
+            bpoly_vert_dragging_ || bpoly_fillet_dragging_ || bpoly_vert_press_armed_ || bpoly_fillet_press_armed_ ||
+            loft_vert_dragging_ || loft_vert_press_armed_;
+        bool ctrl_overlay_chord = false;
+        if (!is_path_render && gm_io.KeyCtrl && !gm_io.KeyShift && !gm_io.KeyAlt &&
+            !gizmo_.is_dragging() && is_shape_target()) {
+            if (const auto* obj = doc::find_object(doc_, sel_.object_id)) {
+                if (const auto* grp = doc::find_group_by_cid(doc_, obj->cid)) {
+                    if (const auto* aop = doc::find_op_recursive(grp->ops, sel_.op_id)) {
+                        ctrl_overlay_chord = doc::is_curve_op_type(aop->type) || aop->type == "bpoly";
+                    }
+                }
+            }
+        }
+        const bool suppress_gz_center = !is_path_render && vp_click_or_hover && !any_popup_open_vp && !viewcube_consumed &&
+                                        is_unselected_overlay_point_hovered(cam_view, last_vp_rect_, gm_pos);
+        const bool suppress_gz_for_loft_dot = suppress_gz_center && !gizmo_.is_dragging() &&
+                                              sel_.loft_station_idx >= 0 && sel_.loft_vert_idx < 0;
         GizmoUpdateResult gz{};
         if (!is_path_render) {
             gz = gizmo_.update_and_draw(
                 dl, cam_view, last_vp_rect_,
-                vp_click_or_hover && !any_popup_open_vp && !viewcube_consumed && !pick_focus_armed_ && !eyedropper_armed_,
-                doc_, sel_);
+                vp_click_or_hover && !any_popup_open_vp && !viewcube_consumed && !pick_focus_armed_ && !eyedropper_armed_ && !point_overlay_busy && !ctrl_overlay_chord && !suppress_gz_for_loft_dot,
+                doc_, sel_, suppress_gz_center);
         }
         if (gz.drag_started) {
             history_.begin_drag(gz.drag_label, doc_, sel_);
@@ -9363,10 +11628,13 @@ bool StudioApp::tick_frame(
         const bool curve_consumed = !is_path_render && draw_curve_overlay_and_handle_input(
             dl, cam_view, last_vp_rect_, hovered_vp && !viewcube_consumed && !ruler_consumed,
             giz_busy || ruler_consumed);
-        const bool bpoly_consumed = !is_path_render && draw_bpoly_overlay_and_handle_input(
+        const bool loft_consumed = !is_path_render && draw_loft_sections_overlay_and_handle_input(
             dl, cam_view, last_vp_rect_, hovered_vp && !viewcube_consumed && !ruler_consumed,
             giz_busy || ruler_consumed || curve_consumed);
-        const bool overlay_consumed = viewcube_consumed || ruler_consumed || curve_consumed || bpoly_consumed;
+        const bool bpoly_consumed = !is_path_render && draw_bpoly_overlay_and_handle_input(
+            dl, cam_view, last_vp_rect_, hovered_vp && !viewcube_consumed && !ruler_consumed,
+            giz_busy || ruler_consumed || curve_consumed || loft_consumed);
+        const bool overlay_consumed = viewcube_consumed || ruler_consumed || curve_consumed || loft_consumed || bpoly_consumed;
         bool modal_click_consumed = false;
 
         if (!overlay_consumed && hovered_vp && !gz.wants_mouse && !gz.hovered &&
@@ -9569,34 +11837,69 @@ bool StudioApp::tick_frame(
             } else {
                 surface_snap_dragging_ = false;
                 if (vp_click_or_hover && !any_popup_open_vp && !gz.wants_mouse && !gz.hovered && ImGui::IsMouseClicked(ImGuiMouseButton_Left)) {
-                    {
-                        const bool dbl = ImGui::IsMouseDoubleClicked(ImGuiMouseButton_Left);
-                        const auto* pm = pick_at_viewport_pos(mio.MousePos.x, mio.MousePos.y);
-                        if (dbl) {
-                            if (pm != nullptr) {
-                                set_shape_mode(true);
-                                if (auto* obj_d = doc::find_object(doc_, sel_.object_id)) {
-                                    if (auto* grp_d = doc::find_group_by_cid(doc_, obj_d->cid)) {
-                                        if (auto* op_d = doc::find_op_recursive(grp_d->ops, sel_.op_id)) {
-                                            if (doc::is_curve_op_type(op_d->type) && !op_d->curve_points.empty()) {
-                                                sel_.curve_point_idx = 0;
-                                            }
-                                        }
-                                    }
-                                }
-                            } else {
-                                set_shape_mode(false);
-                            }
-                        }
+                    const uint32_t pre_click_op = sel_.op_id;
+                    const bool had_pt_sel = sel_.shape_mode &&
+                        (sel_.curve_point_idx >= 0 || sel_.bpoly_vert_idx >= 0 ||
+                         sel_.loft_station_idx >= 0 || sel_.loft_vert_idx >= 0 ||
+                         sel_.tube_sub_mode != doc::CurveEditSubMode::Whole);
+                    const bool dbl = ImGui::IsMouseDoubleClicked(ImGuiMouseButton_Left);
+                    const auto* pm = pick_at_viewport_pos(mio.MousePos.x, mio.MousePos.y,
+                                                           !dbl && mio.KeyShift, !dbl && mio.KeyCtrl);
+                    if (dbl) {
+                        vp_point_deselect_armed_ = false;
                         if (pm != nullptr) {
-                            surface_press_armed_ = true;
-                            surface_press_ctrl_ = mio.KeyCtrl;
-                            surface_press_shift_ = mio.KeyShift;
-                            surface_press_d_ = (!ImGui::IsMouseDown(ImGuiMouseButton_Right) && !freecam_enabled_ &&
-                                                ImGui::IsKeyDown(ImGuiKey_D) && !mio.KeyCtrl && !mio.KeyAlt);
-                            surface_press_pos_ = mio.MousePos;
+                            set_shape_mode(true);
+                            sel_.curve_point_idx = -1;
+                            sel_.bpoly_vert_idx = -1;
+                            sel_.loft_station_idx = -1;
+                            sel_.loft_vert_idx = -1;
+                            sel_.tube_sub_mode = doc::CurveEditSubMode::Whole;
                         } else {
-                            surface_press_armed_ = false;
+                            set_shape_mode(false);
+                        }
+                    } else if (had_pt_sel && !mio.KeyCtrl && !mio.KeyShift && !mio.KeyAlt &&
+                               !ImGui::IsMouseDown(ImGuiMouseButton_Right) && !ImGui::IsMouseDown(ImGuiMouseButton_Middle) &&
+                               (pm == nullptr || pm->op_id == pre_click_op)) {
+                        vp_point_deselect_armed_ = true;
+                        vp_point_deselect_press_pos_ = mio.MousePos;
+                    } else {
+                        vp_point_deselect_armed_ = false;
+                    }
+                    if (pm != nullptr) {
+                        surface_press_armed_ = true;
+                        surface_press_ctrl_ = mio.KeyCtrl;
+                        surface_press_shift_ = mio.KeyShift;
+                        surface_press_d_ = (!ImGui::IsMouseDown(ImGuiMouseButton_Right) && !freecam_enabled_ &&
+                                            ImGui::IsKeyDown(ImGuiKey_D) && !mio.KeyCtrl && !mio.KeyAlt);
+                        surface_press_pos_ = mio.MousePos;
+                    } else {
+                        surface_press_armed_ = false;
+                    }
+                }
+                if (vp_point_deselect_armed_) {
+                    if (ImGui::IsMouseDown(ImGuiMouseButton_Right) || ImGui::IsMouseDown(ImGuiMouseButton_Middle) ||
+                        gizmo_.is_dragging() || curve_pt_free_dragging_ || curve_pt_snap_dragging_ ||
+                        bpoly_vert_dragging_ || bpoly_fillet_dragging_ || loft_vert_dragging_) {
+                        vp_point_deselect_armed_ = false;
+                    } else if (std::hypot(mio.MousePos.x - vp_point_deselect_press_pos_.x,
+                                          mio.MousePos.y - vp_point_deselect_press_pos_.y) >= 4.0f) {
+                        vp_point_deselect_armed_ = false;
+                    } else if (!ImGui::IsMouseDown(ImGuiMouseButton_Left)) {
+                        vp_point_deselect_armed_ = false;
+                        if (sel_.shape_mode && sel_.loft_vert_idx >= 0) {
+                            sel_.loft_vert_idx = -1;
+                            camera_dirty_ = true;
+                            last_status_ = "Station Ring selected";
+                        } else if (sel_.shape_mode &&
+                                   (sel_.curve_point_idx >= 0 || sel_.bpoly_vert_idx >= 0 ||
+                                    sel_.loft_station_idx >= 0 || sel_.tube_sub_mode != doc::CurveEditSubMode::Whole)) {
+                            sel_.curve_point_idx = -1;
+                            sel_.bpoly_vert_idx = -1;
+                            sel_.loft_station_idx = -1;
+                            sel_.loft_vert_idx = -1;
+                            sel_.tube_sub_mode = doc::CurveEditSubMode::Whole;
+                            camera_dirty_ = true;
+                            last_status_ = "Whole Op gizmo active";
                         }
                     }
                 }
@@ -10142,7 +12445,11 @@ bool StudioApp::insert_kitbash_asset(size_t asset_idx,
         }
     }
     sel_.object_id = new_oid;
+    sel_.selected_object_ids = {new_oid};
+    obj_sel_anchor_id_ = new_oid;
     sel_.op_id = new_opid;
+    sel_.selected_op_ids = {new_opid};
+    op_sel_anchor_id_ = new_opid;
     sel_.shape_mode = !kp.as_new_object;
     sel_.mirror_x_side = false;
     sel_.mirror_copy_mask = 0u;

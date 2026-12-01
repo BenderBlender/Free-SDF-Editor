@@ -18,6 +18,7 @@ enum class DiagnosticKind : uint32_t {
     KaleidoscopeCopyCap,         // калейдоскоп+зеркало превысили лимит 32 копии (или k_count > 16)
     ArrayCycleOrInvalidPath,     // цикл или вырожденная кривая в Path Array
     ArrayLimitClamped,           // число инстансов/эдитов/групп ограничено защитным порогом
+    NonUniformParentScale,       // родительская папка содержала неоднородный масштаб — приведён к UniformOnly
 };
 
 struct CompileDiagnostic {
@@ -29,6 +30,7 @@ struct CompileDiagnostic {
 
 struct CompileStats {
     uint32_t compiled_objects = 0;
+    uint32_t compiled_folders = 0;
     uint32_t skipped_empty_objects = 0;
     uint32_t compiled_ops = 0;
     uint32_t mirrored_matrices = 0;

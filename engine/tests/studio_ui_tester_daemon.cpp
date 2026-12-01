@@ -434,6 +434,7 @@ const char* left_tab_name(sdf_studio::LeftPanelTab t) {
     case sdf_studio::LeftPanelTab::Sculpt: return "Sculpt";
     case sdf_studio::LeftPanelTab::View: return "View";
     case sdf_studio::LeftPanelTab::Browser: return "Files";
+    case sdf_studio::LeftPanelTab::Rig: return "Rig";
     }
     return "Scene";
 }
@@ -472,6 +473,8 @@ void append_stack_ops_json(std::ostringstream& os,
            << "\"type\":\"" << json_escape(op.type) << "\","
            << "\"mode\":\"" << json_escape(m) << "\","
            << "\"depth\":" << depth << ","
+           << "\"is_group\":" << (op.type == "group" ? "true" : "false") << ","
+           << "\"is_csg_scope\":" << (sdf_studio::doc::is_csg_scope_group(op) ? "true" : "false") << ","
            << "\"has_blend\":" << (op.has_blend ? "true" : "false") << ","
            << "\"blend\":" << op.blend << ","
            << "\"blend_style\":" << static_cast<int>(op.blend_style) << ","
@@ -523,10 +526,39 @@ std::string build_state_json(sdf_studio::StudioHost& host, sdf_studio::StudioApp
     os << "\"brush_radius_mm\":" << app.pen_machine().config().max_radius_mm << ",";
     os << "\"gizmo_tool\":\"" << gizmo_tool_name(app.gizmo().tool()) << "\",";
     os << "\"gizmo_space\":\"" << gizmo_space_name(app.gizmo().space()) << "\",";
+    os << "\"gizmo_pivot_mode\":\"" << (app.gizmo().pivot_mode() == sdf_studio::GizmoPivotMode::ActiveItem ? "Active" : "Center") << "\",";
     os << "\"object_count\":" << doc.objects.size() << ",";
     os << "\"selected_object\":\"" << json_escape(sel_obj_name) << "\",";
     os << "\"selected_object_id\":" << sel.object_id << ",";
     os << "\"selected_op_id\":" << sel.op_id << ",";
+    os << "\"selected_curve_point\":" << sel.curve_point_idx << ",";
+    os << "\"selected_bpoly_vert\":" << sel.bpoly_vert_idx << ",";
+    os << "\"tube_sub_mode\":" << static_cast<int>(sel.tube_sub_mode) << ",";
+    os << "\"selected_loft_station\":" << sel.loft_station_idx << ",";
+    os << "\"selected_loft_vert\":" << sel.loft_vert_idx << ",";
+    {
+        int loft_cnt = 0;
+        if (const auto* o = sdf_studio::doc::find_object(doc, sel.object_id)) {
+            if (const auto* g = sdf_studio::doc::find_group_by_cid(doc, o->cid)) {
+                if (const auto* op = sdf_studio::doc::find_op_recursive(g->ops, sel.op_id)) {
+                    loft_cnt = static_cast<int>(op->tube_loft_stations.size());
+                }
+            }
+        }
+        os << "\"loft_station_count\":" << loft_cnt << ",";
+    }
+    os << "\"selected_object_ids\":[";
+    for (size_t i = 0; i < sel.selected_object_ids.size(); ++i) {
+        if (i > 0) os << ",";
+        os << sel.selected_object_ids[i];
+    }
+    os << "],";
+    os << "\"selected_op_ids\":[";
+    for (size_t i = 0; i < sel.selected_op_ids.size(); ++i) {
+        if (i > 0) os << ",";
+        os << sel.selected_op_ids[i];
+    }
+    os << "],";
     os << "\"current_doc_path\":\"" << json_escape(app.current_doc_path().string()) << "\",";
     os << "\"loaded_doc_name\":\"" << json_escape(app.loaded_doc_name()) << "\",";
     os << "\"dirty\":" << (app.is_dirty() ? "true" : "false") << ",";
@@ -546,17 +578,25 @@ std::string build_state_json(sdf_studio::StudioHost& host, sdf_studio::StudioApp
     os << "\"camera\":{\"target\":[" << tgt[0] << "," << tgt[1] << "," << tgt[2] << "],\"yaw_rad\":" << cam_pose.yaw_rad()
        << ",\"pitch_rad\":" << cam_pose.pitch_rad() << ",\"dist_mm\":" << cam_pose.distance_mm() << "},";
     os << "\"status\":\"" << json_escape(app.last_status_message()) << "\",";
+    const auto hierarchy = sdf_studio::doc::resolve_object_hierarchy(doc);
     os << "\"objects\":[";
     for (size_t oi = 0; oi < doc.objects.size(); ++oi) {
         if (oi > 0) os << ",";
         const auto& ob = doc.objects[oi];
-        const auto* og = sdf_studio::doc::find_group_by_cid(doc, ob.cid);
+        const auto* og = ob.is_folder() ? nullptr : sdf_studio::doc::find_group_by_cid(doc, ob.cid);
+        const bool eff_v = (oi < hierarchy.size()) ? hierarchy[oi].eff_visible : ob.visible;
+        const bool eff_l = (oi < hierarchy.size()) ? hierarchy[oi].eff_locked : ob.locked;
         os << "{"
            << "\"id\":" << ob.id << ","
+           << "\"parent_id\":" << ob.parent_id << ","
+           << "\"type\":\"" << json_escape(ob.type) << "\","
+           << "\"is_folder\":" << (ob.is_folder() ? "true" : "false") << ","
            << "\"cid\":" << ob.cid << ","
            << "\"name\":\"" << json_escape(ob.name) << "\","
            << "\"visible\":" << (ob.visible ? "true" : "false") << ","
+           << "\"eff_visible\":" << (eff_v ? "true" : "false") << ","
            << "\"locked\":" << (ob.locked ? "true" : "false") << ","
+           << "\"eff_locked\":" << (eff_l ? "true" : "false") << ","
            << "\"res\":" << ob.res << ","
            << "\"op_count\":" << (og ? og->ops.size() : 0u)
            << "}";

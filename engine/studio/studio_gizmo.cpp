@@ -2,7 +2,12 @@
 #include "doc/document_compiler.h"
 
 #include <algorithm>
+#include <cctype>
 #include <cmath>
+#include <cstdio>
+#include <cstdlib>
+#include <sstream>
+#include <unordered_set>
 
 namespace sdf_studio {
 
@@ -176,6 +181,8 @@ bool point_in_quad_px(ImVec2 p, ImVec2 a, ImVec2 b, ImVec2 c, ImVec2 d) noexcept
     auto cross_2d = [](ImVec2 o, ImVec2 u, ImVec2 v) {
         return (u.x - o.x) * (v.y - o.y) - (u.y - o.y) * (v.x - o.x);
     };
+    const float area2 = std::abs(cross_2d(a, b, c)) + std::abs(cross_2d(a, c, d));
+    if (area2 < 16.0f) return false;
     const float c0 = cross_2d(a, b, p);
     const float c1 = cross_2d(b, c, p);
     const float c2 = cross_2d(c, d, p);
@@ -333,93 +340,442 @@ bool project_world_to_screen(const sdf_engine::CameraView& cam,
     return std::isfinite(out_screen.x) && std::isfinite(out_screen.y);
 }
 
+std::vector<uint32_t> resolved_object_roots(const doc::SceneDocument& doc, const doc::SelectionState& sel) {
+    if (!sel.selected_object_ids.empty()) {
+        auto roots = doc::filter_object_selection_roots(doc, sel.selected_object_ids);
+        if (!roots.empty()) return roots;
+    }
+    if (sel.object_id != 0u && doc::find_object(doc, sel.object_id) != nullptr) {
+        return {sel.object_id};
+    }
+    return {};
+}
+
+std::vector<uint32_t> resolved_op_roots(const doc::GroupDef& grp, const doc::SelectionState& sel) {
+    if (!sel.selected_op_ids.empty()) {
+        auto roots = doc::filter_op_selection_roots(grp.ops, sel.selected_op_ids);
+        if (!roots.empty()) return roots;
+    }
+    if (sel.op_id != 0u && doc::find_op_recursive(grp.ops, sel.op_id) != nullptr) {
+        return {sel.op_id};
+    }
+    return {};
+}
+
+std::array<double, 3> compute_single_object_center_doc(const doc::SceneDocument& doc,
+                                                       const doc::ObjectNode& obj,
+                                                       const doc::TransformTrs& wtr) noexcept {
+    const std::array<double, 3> T_obj{wtr.t[0], wtr.t[1], wtr.t[2]};
+    if (obj.is_folder()) {
+        return T_obj;
+    }
+    const auto* grp = doc::find_group_by_cid(doc, obj.cid);
+    if (!grp || grp->ops.empty()) {
+        return T_obj;
+    }
+    const Mat3d R_obj = mat3d_from_cols_f(wtr.r);
+    bool have_b = false;
+    std::array<double, 3> bmin{}, bmax{};
+    auto accum = [&](const auto& self_fn, const std::vector<doc::CsgOpNode>& ops) -> void {
+        for (const auto& op : ops) {
+            if (op.type == "group") {
+                self_fn(self_fn, op.children);
+                continue;
+            }
+            const uint8_t req_m = op.has_m_flag ? static_cast<uint8_t>(op.m_flag & 7) : 0u;
+            for (uint8_t mp = 0; mp < 8u; ++mp) {
+                if ((mp & ~req_m) != 0u) continue;
+                const std::array<double, 3> scaled_t{
+                    double(wtr.s[0]) * (((mp & 1u) != 0u) ? -double(op.transform.t[0]) : double(op.transform.t[0])),
+                    double(wtr.s[1]) * (((mp & 2u) != 0u) ? -double(op.transform.t[1]) : double(op.transform.t[1])),
+                    double(wtr.s[2]) * (((mp & 4u) != 0u) ? -double(op.transform.t[2]) : double(op.transform.t[2])),
+                };
+                const auto off = mat3d_mul_vec(R_obj, scaled_t);
+                const std::array<double, 3> p{T_obj[0] + off[0], T_obj[1] + off[1], T_obj[2] + off[2]};
+                if (!have_b) {
+                    bmin = bmax = p;
+                    have_b = true;
+                } else {
+                    for (int a = 0; a < 3; ++a) {
+                        bmin[a] = std::min(bmin[a], p[a]);
+                        bmax[a] = std::max(bmax[a], p[a]);
+                    }
+                }
+            }
+        }
+    };
+    accum(accum, grp->ops);
+    if (have_b) {
+        return {0.5 * (bmin[0] + bmax[0]), 0.5 * (bmin[1] + bmax[1]), 0.5 * (bmin[2] + bmax[2])};
+    }
+    return T_obj;
+}
+
+bool extract_bpoly_xy_points(const doc::CsgOpNode& op,
+                             std::vector<std::array<double, 2>>& out_xy,
+                             bool* out_is_triples = nullptr) noexcept {
+    out_xy.clear();
+    const doc::ExtraField* vf = nullptr;
+    for (const auto& ef : op.extra_fields) {
+        if (ef.key == "v") {
+            vf = &ef;
+            break;
+        }
+    }
+    if (!vf || vf->value.empty()) return false;
+    std::vector<double> vs;
+    const char* p = vf->value.c_str();
+    while (*p) {
+        while (*p && (std::isspace(static_cast<unsigned char>(*p)) || *p == ',' || *p == ';')) ++p;
+        if (!*p) break;
+        char* endp = nullptr;
+        const double v = std::strtod(p, &endp);
+        if (endp == p) break;
+        if (std::isfinite(v)) vs.push_back(v);
+        p = endp;
+    }
+    const bool triples = (vs.size() >= 6u && (vs.size() % 3u == 0u));
+    if (out_is_triples) *out_is_triples = triples;
+    const size_t step = triples ? 3u : 2u;
+    for (size_t i = 0; i + 1u < vs.size(); i += step) {
+        out_xy.push_back({vs[i], vs[i + 1u]});
+    }
+    return !out_xy.empty();
+}
+
+bool translate_bpoly_vertex(doc::CsgOpNode& op, int32_t vert_idx, double dx, double dy) noexcept {
+    if (vert_idx < 0) return false;
+    doc::ExtraField* vf = nullptr;
+    for (auto& ef : op.extra_fields) {
+        if (ef.key == "v") {
+            vf = &ef;
+            break;
+        }
+    }
+    if (!vf || vf->value.empty()) return false;
+    std::vector<double> vs;
+    const char* p = vf->value.c_str();
+    while (*p) {
+        while (*p && (std::isspace(static_cast<unsigned char>(*p)) || *p == ',' || *p == ';')) ++p;
+        if (!*p) break;
+        char* endp = nullptr;
+        const double v = std::strtod(p, &endp);
+        if (endp == p) break;
+        if (std::isfinite(v)) vs.push_back(v);
+        p = endp;
+    }
+    const bool triples = (vs.size() >= 6u && (vs.size() % 3u == 0u));
+    const size_t step = triples ? 3u : 2u;
+    const size_t count = vs.size() / step;
+    if (static_cast<size_t>(vert_idx) >= count) return false;
+    vs[static_cast<size_t>(vert_idx) * step + 0u] += dx;
+    vs[static_cast<size_t>(vert_idx) * step + 1u] += dy;
+    std::ostringstream os;
+    os.precision(5);
+    for (size_t i = 0; i < vs.size(); ++i) {
+        if (i > 0u) os << ' ';
+        os << vs[i];
+    }
+    vf->value = os.str();
+    return true;
+}
+
+bool scale_bpoly_vertex_radius(doc::CsgOpNode& op, int32_t vert_idx, float factor) noexcept {
+    if (vert_idx < 0 || factor <= 0.0f) return false;
+    std::vector<std::array<double, 2>> xy;
+    if (!extract_bpoly_xy_points(op, xy) || static_cast<size_t>(vert_idx) >= xy.size()) return false;
+    doc::ExtraField* vrf = nullptr;
+    for (auto& ef : op.extra_fields) {
+        if (ef.key == "v_r") {
+            vrf = &ef;
+            break;
+        }
+    }
+    std::vector<double> vrs;
+    if (vrf) {
+        const char* p = vrf->value.c_str();
+        while (*p) {
+            while (*p && (std::isspace(static_cast<unsigned char>(*p)) || *p == ',')) ++p;
+            if (!*p) break;
+            char* endp = nullptr;
+            const double v = std::strtod(p, &endp);
+            if (endp == p) break;
+            if (std::isfinite(v)) vrs.push_back(v);
+            p = endp;
+        }
+    }
+    if (vrs.size() < xy.size()) vrs.resize(xy.size(), 0.0);
+    const size_t idx = static_cast<size_t>(vert_idx);
+    const double base_r = (vrs[idx] > 1e-3) ? vrs[idx] : 0.5;
+    vrs[idx] = std::clamp(base_r * double(factor), 0.0, 200.0);
+    std::ostringstream os;
+    os.precision(4);
+    for (size_t i = 0; i < vrs.size(); ++i) {
+        if (i > 0u) os << ' ';
+        os << vrs[i];
+    }
+    if (vrf) vrf->value = os.str();
+    else op.extra_fields.push_back({"v_r", os.str(), false});
+    return true;
+}
+
+bool compute_leaf_op_pose_doc(const doc::TransformTrs& obj_wtr,
+                              const doc::CsgOpNode& op,
+                              const doc::SelectionState& sel,
+                              bool include_curve_pt,
+                              std::array<double, 3>& out_pos_doc,
+                              Mat3d& out_R_doc) noexcept {
+    const Mat3d R_obj = mat3d_from_cols_f(obj_wtr.r);
+    const std::array<double, 3> T_obj{obj_wtr.t[0], obj_wtr.t[1], obj_wtr.t[2]};
+    const uint8_t mmask = effective_mirror_mask(sel, op);
+    const std::array<double, 3> scaled_t_op{
+        double(obj_wtr.s[0]) * (((mmask & 1u) != 0u) ? -double(op.transform.t[0]) : double(op.transform.t[0])),
+        double(obj_wtr.s[1]) * (((mmask & 2u) != 0u) ? -double(op.transform.t[1]) : double(op.transform.t[1])),
+        double(obj_wtr.s[2]) * (((mmask & 4u) != 0u) ? -double(op.transform.t[2]) : double(op.transform.t[2])),
+    };
+    const auto off = mat3d_mul_vec(R_obj, scaled_t_op);
+    out_pos_doc = {T_obj[0] + off[0], T_obj[1] + off[1], T_obj[2] + off[2]};
+
+    Mat3d R_op = mat3d_from_cols_f(op.transform.r);
+    for (int a = 0; a < 3; ++a) {
+        if ((mmask & (1u << a)) != 0u) {
+            for (int c = 0; c < 3; ++c) {
+                R_op.cols[c][a] = -R_op.cols[c][a];
+            }
+        }
+    }
+    auto apply_local_offset = [&](const std::array<double, 3>& loc_pt) noexcept {
+        const auto p_op = mat3d_mul_vec(R_op, loc_pt);
+        const std::array<double, 3> scaled_p_op{
+            double(obj_wtr.s[0]) * p_op[0],
+            double(obj_wtr.s[1]) * p_op[1],
+            double(obj_wtr.s[2]) * p_op[2],
+        };
+        const auto cp_off = mat3d_mul_vec(R_obj, scaled_p_op);
+        out_pos_doc[0] += cp_off[0];
+        out_pos_doc[1] += cp_off[1];
+        out_pos_doc[2] += cp_off[2];
+    };
+    if (include_curve_pt && doc::is_curve_op_type(op.type) && !op.curve_points.empty()) {
+        if (sel.curve_point_idx >= 0 &&
+            static_cast<size_t>(sel.curve_point_idx) < op.curve_points.size()) {
+            const auto& cp = op.curve_points[static_cast<size_t>(sel.curve_point_idx)];
+            const double z_local = op.curve_is_3d ? double(cp.pos[2]) : double(op.curve_points[0].pos[2]);
+            apply_local_offset({double(cp.pos[0]), double(cp.pos[1]), z_local});
+        } else {
+            double mn[3]{1e30, 1e30, 1e30}, mx[3]{-1e30, -1e30, -1e30};
+            const double z0 = double(op.curve_points[0].pos[2]);
+            for (const auto& cp : op.curve_points) {
+                const double lz = op.curve_is_3d ? double(cp.pos[2]) : z0;
+                mn[0] = std::min(mn[0], double(cp.pos[0]));
+                mn[1] = std::min(mn[1], double(cp.pos[1]));
+                mn[2] = std::min(mn[2], lz);
+                mx[0] = std::max(mx[0], double(cp.pos[0]));
+                mx[1] = std::max(mx[1], double(cp.pos[1]));
+                mx[2] = std::max(mx[2], lz);
+            }
+            apply_local_offset({0.5 * (mn[0] + mx[0]), 0.5 * (mn[1] + mx[1]), 0.5 * (mn[2] + mx[2])});
+        }
+    } else if (include_curve_pt && op.type == "bpoly") {
+        std::vector<std::array<double, 2>> bpts;
+        if (extract_bpoly_xy_points(op, bpts)) {
+            if (sel.bpoly_vert_idx >= 0 && static_cast<size_t>(sel.bpoly_vert_idx) < bpts.size()) {
+                const auto& vp = bpts[static_cast<size_t>(sel.bpoly_vert_idx)];
+                apply_local_offset({vp[0], vp[1], 0.0});
+            } else {
+                double mnx = 1e30, mny = 1e30, mxx = -1e30, mxy = -1e30;
+                for (const auto& vp : bpts) {
+                    mnx = std::min(mnx, vp[0]);
+                    mny = std::min(mny, vp[1]);
+                    mxx = std::max(mxx, vp[0]);
+                    mxy = std::max(mxy, vp[1]);
+                }
+                apply_local_offset({0.5 * (mnx + mxx), 0.5 * (mny + mxy), 0.0});
+            }
+        }
+    }
+    out_R_doc = mat3d_mul(R_obj, R_op);
+    return true;
+}
+
+bool compute_op_tree_pose_doc(const doc::TransformTrs& obj_wtr,
+                              const doc::CsgOpNode& op,
+                              const doc::SelectionState& sel,
+                              bool single_root_selected,
+                              std::array<double, 3>& out_pos_doc,
+                              Mat3d& out_R_doc) noexcept {
+    if (op.type != "group") {
+        return compute_leaf_op_pose_doc(obj_wtr, op, sel, single_root_selected, out_pos_doc, out_R_doc);
+    }
+    bool have_b = false;
+    std::array<double, 3> bmin{}, bmax{};
+    auto accum = [&](const auto& self_fn, const doc::CsgOpNode& node) -> void {
+        if (node.type != "group") {
+            std::array<double, 3> p{};
+            Mat3d r{};
+            compute_leaf_op_pose_doc(obj_wtr, node, sel, false, p, r);
+            if (!have_b) {
+                bmin = bmax = p;
+                have_b = true;
+            } else {
+                for (int a = 0; a < 3; ++a) {
+                    bmin[a] = std::min(bmin[a], p[a]);
+                    bmax[a] = std::max(bmax[a], p[a]);
+                }
+            }
+            return;
+        }
+        for (const auto& ch : node.children) {
+            self_fn(self_fn, ch);
+        }
+    };
+    accum(accum, op);
+    out_R_doc = mat3d_from_cols_f(obj_wtr.r);
+    if (have_b) {
+        out_pos_doc = {0.5 * (bmin[0] + bmax[0]), 0.5 * (bmin[1] + bmax[1]), 0.5 * (bmin[2] + bmax[2])};
+    } else {
+        out_pos_doc = {obj_wtr.t[0], obj_wtr.t[1], obj_wtr.t[2]};
+    }
+    return true;
+}
+
+void scale_single_leaf_op(doc::CsgOpNode& op,
+                          int axis_idx,
+                          float factor) noexcept {
+    const std::array<float, 3> prev_s = op.transform.s;
+    if (axis_idx < 0 || axis_idx > 2 || op.type == "gear") {
+        for (int a = 0; a < 3; ++a) {
+            op.transform.s[a] = std::clamp(op.transform.s[a] * factor, 0.05f, 2000.0f);
+        }
+    } else {
+        op.transform.s[axis_idx] = std::clamp(op.transform.s[axis_idx] * factor, 0.05f, 2000.0f);
+    }
+    if (op.type == "bpoly") {
+        const float fx = (prev_s[0] > 1e-4f) ? (op.transform.s[0] / prev_s[0]) : 1.0f;
+        const float fy = (prev_s[1] > 1e-4f) ? (op.transform.s[1] / prev_s[1]) : 1.0f;
+        doc::scale_bpoly_extra_fields(op, fx, fy);
+    } else if (op.type == "gear") {
+        const float fz = (prev_s[2] > 1e-4f) ? (op.transform.s[2] / prev_s[2]) : factor;
+        const float fxy = (axis_idx == 2) ? 1.0f : factor;
+        const float ff = (axis_idx < 0 || axis_idx > 2) ? factor : fxy;
+        if (axis_idx != 2 || axis_idx < 0 || axis_idx > 2) {
+            op.gear.pitch_radius_mm *= ff;
+            op.gear.tooth_height_mm *= ff;
+            op.gear.bevel_mm *= ff;
+            op.gear.bore_radius_mm *= ff;
+            op.gear.hub_radius_mm *= ff;
+            op.gear.keyway_width_mm *= ff;
+            op.gear.keyway_depth_mm *= ff;
+            op.gear.web_inner_r_mm *= ff;
+            op.gear.web_outer_r_mm *= ff;
+            op.gear.lighten_hole_r_mm *= ff;
+        }
+        if (axis_idx == 2 || axis_idx < 0 || axis_idx > 2 || op.type == "gear") {
+            op.gear.thickness_mm *= fz;
+            op.gear.hub_thickness_mm *= fz;
+            op.gear.web_depth_mm *= fz;
+        }
+    }
+}
+
 GizmoFrame compute_selection_world_frame(const doc::SceneDocument& doc,
                                          const doc::SelectionState& sel,
-                                         GizmoSpace space) noexcept {
+                                         GizmoSpace space,
+                                         GizmoPivotMode pivot_mode) noexcept {
     GizmoFrame frame{};
-    const auto* obj = doc::find_object(doc, sel.object_id);
-    if (!obj) return frame;
-
+    const auto hierarchy = doc::resolve_object_hierarchy(doc);
     const Mat3d z2y = doc.z_up_coords ? mat3d_zup_to_yup() : Mat3d{};
-    const Mat3d R_obj = mat3d_from_cols_f(obj->transform.r);
-    const std::array<double, 3> T_obj{obj->transform.t[0], obj->transform.t[1], obj->transform.t[2]};
 
-    std::array<double, 3> pos_doc = T_obj;
-    Mat3d R_doc = R_obj;
+    std::array<double, 3> pos_doc{};
+    Mat3d R_doc{};
 
-    const auto* grp = doc::find_group_by_cid(doc, obj->cid);
-    if (sel.shape_mode && sel.op_id != 0) {
-        const doc::CsgOpNode* op = grp ? doc::find_op_recursive(grp->ops, sel.op_id) : nullptr;
-        if (op) {
-            const uint8_t mmask = effective_mirror_mask(sel, *op);
-            const std::array<double, 3> scaled_t_op{
-                double(obj->transform.s[0]) * (((mmask & 1u) != 0u) ? -double(op->transform.t[0]) : double(op->transform.t[0])),
-                double(obj->transform.s[1]) * (((mmask & 2u) != 0u) ? -double(op->transform.t[1]) : double(op->transform.t[1])),
-                double(obj->transform.s[2]) * (((mmask & 4u) != 0u) ? -double(op->transform.t[2]) : double(op->transform.t[2])),
-            };
-            auto off = mat3d_mul_vec(R_obj, scaled_t_op);
-            pos_doc = {T_obj[0] + off[0], T_obj[1] + off[1], T_obj[2] + off[2]};
-            Mat3d R_op = mat3d_from_cols_f(op->transform.r);
-            for (int a = 0; a < 3; ++a) {
-                if ((mmask & (1u << a)) != 0u) {
-                    for (int c = 0; c < 3; ++c) {
-                        R_op.cols[c][a] = -R_op.cols[c][a];
-                    }
-                }
-            }
-            if (doc::is_curve_op_type(op->type) &&
-                sel.curve_point_idx >= 0 &&
-                static_cast<size_t>(sel.curve_point_idx) < op->curve_points.size()) {
-                const auto& cp = op->curve_points[static_cast<size_t>(sel.curve_point_idx)];
-                const double z_local = op->curve_is_3d ? double(cp.pos[2]) : double(op->curve_points[0].pos[2]);
-                const auto p_op = mat3d_mul_vec(R_op, {double(cp.pos[0]), double(cp.pos[1]), z_local});
-                const std::array<double, 3> scaled_p_op{
-                    double(obj->transform.s[0]) * p_op[0],
-                    double(obj->transform.s[1]) * p_op[1],
-                    double(obj->transform.s[2]) * p_op[2],
-                };
-                const auto cp_off = mat3d_mul_vec(R_obj, scaled_p_op);
-                pos_doc[0] += cp_off[0];
-                pos_doc[1] += cp_off[1];
-                pos_doc[2] += cp_off[2];
-            }
-            R_doc = mat3d_mul(R_obj, R_op);
-        }
-    } else if (grp && !grp->ops.empty()) {
-        // Center World/Object gizmo on geometric centroid of its CSG ops (fixes .mcsg offsets like car wheels).
+    const auto* primary_obj = doc::find_object(doc, sel.object_id);
+    if (sel.shape_mode && primary_obj && !primary_obj->is_folder() &&
+        (sel.op_id != 0u || !sel.selected_op_ids.empty())) {
+        const auto* grp = doc::find_group_by_cid(doc, primary_obj->cid);
+        const auto* rinfo = doc::find_resolved_object(hierarchy, primary_obj->id);
+        if (!grp || !rinfo) return frame;
+        const auto op_roots = resolved_op_roots(*grp, sel);
+        if (op_roots.empty()) return frame;
+
+        const doc::TransformTrs obj_wtr = rinfo->world_trs;
         bool have_b = false;
         std::array<double, 3> bmin{}, bmax{};
-        auto accum = [&](const auto& self_fn, const std::vector<doc::CsgOpNode>& ops) -> void {
-            for (const auto& op : ops) {
-                if (op.type == "group") {
-                    self_fn(self_fn, op.children);
-                    continue;
-                }
-                const uint8_t req_m = op.has_m_flag ? static_cast<uint8_t>(op.m_flag & 7) : 0u;
-                for (uint8_t mp = 0; mp < 8u; ++mp) {
-                    if ((mp & ~req_m) != 0u) continue;
-                    const std::array<double, 3> scaled_t{
-                        double(obj->transform.s[0]) * (((mp & 1u) != 0u) ? -double(op.transform.t[0]) : double(op.transform.t[0])),
-                        double(obj->transform.s[1]) * (((mp & 2u) != 0u) ? -double(op.transform.t[1]) : double(op.transform.t[1])),
-                        double(obj->transform.s[2]) * (((mp & 4u) != 0u) ? -double(op.transform.t[2]) : double(op.transform.t[2])),
-                    };
-                    const auto off = mat3d_mul_vec(R_obj, scaled_t);
-                    const std::array<double, 3> p{T_obj[0] + off[0], T_obj[1] + off[1], T_obj[2] + off[2]};
-                    if (!have_b) {
-                        bmin = bmax = p;
-                        have_b = true;
-                    } else {
-                        for (int a = 0; a < 3; ++a) {
-                            bmin[a] = std::min(bmin[a], p[a]);
-                            bmax[a] = std::max(bmax[a], p[a]);
-                        }
-                    }
+        bool has_active = false;
+        std::array<double, 3> active_pos{};
+        Mat3d active_R = mat3d_from_cols_f(obj_wtr.r);
+        const bool single_root = (op_roots.size() == 1u);
+
+        for (uint32_t oid : op_roots) {
+            const doc::CsgOpNode* op = doc::find_op_recursive(grp->ops, oid);
+            if (!op) continue;
+            std::array<double, 3> p{};
+            Mat3d r{};
+            compute_op_tree_pose_doc(obj_wtr, *op, sel, single_root && (oid == sel.op_id), p, r);
+            if (!have_b) {
+                bmin = bmax = p;
+                have_b = true;
+            } else {
+                for (int a = 0; a < 3; ++a) {
+                    bmin[a] = std::min(bmin[a], p[a]);
+                    bmax[a] = std::max(bmax[a], p[a]);
                 }
             }
-        };
-        accum(accum, grp->ops);
-        if (have_b) {
+            if (oid == sel.op_id || !has_active) {
+                has_active = (oid == sel.op_id) || !has_active;
+                active_pos = p;
+                active_R = r;
+            }
+        }
+        if (!have_b) return frame;
+
+        if (pivot_mode == GizmoPivotMode::ActiveItem && has_active) {
+            pos_doc = active_pos;
+            R_doc = active_R;
+        } else if (single_root) {
+            pos_doc = active_pos;
+            R_doc = active_R;
+        } else {
             pos_doc = {0.5 * (bmin[0] + bmax[0]), 0.5 * (bmin[1] + bmax[1]), 0.5 * (bmin[2] + bmax[2])};
+            R_doc = mat3d_from_cols_f(obj_wtr.r);
+        }
+    } else {
+        const auto obj_roots = resolved_object_roots(doc, sel);
+        if (obj_roots.empty()) return frame;
+
+        bool have_b = false;
+        std::array<double, 3> bmin{}, bmax{};
+        bool has_active = false;
+        std::array<double, 3> active_pos{};
+        Mat3d active_R{};
+        for (uint32_t oid : obj_roots) {
+            const auto* obj = doc::find_object(doc, oid);
+            const auto* rinfo = doc::find_resolved_object(hierarchy, oid);
+            if (!obj || !rinfo) continue;
+            const auto center = compute_single_object_center_doc(doc, *obj, rinfo->world_trs);
+            if (!have_b) {
+                bmin = bmax = center;
+                have_b = true;
+            } else {
+                for (int a = 0; a < 3; ++a) {
+                    bmin[a] = std::min(bmin[a], center[a]);
+                    bmax[a] = std::max(bmax[a], center[a]);
+                }
+            }
+            if (oid == sel.object_id || !has_active) {
+                has_active = true;
+                active_pos = center;
+                active_R = mat3d_from_cols_f(rinfo->world_trs.r);
+            }
+        }
+        if (!have_b) return frame;
+
+        if (pivot_mode == GizmoPivotMode::ActiveItem || obj_roots.size() == 1u) {
+            pos_doc = active_pos;
+            R_doc = active_R;
+        } else {
+            pos_doc = {0.5 * (bmin[0] + bmax[0]), 0.5 * (bmin[1] + bmax[1]), 0.5 * (bmin[2] + bmax[2])};
+            R_doc = active_R;
         }
     }
 
@@ -433,6 +789,38 @@ GizmoFrame compute_selection_world_frame(const doc::SceneDocument& doc,
             static_cast<float>(R_w.cols[a][2]),
         }, frame.axes_world[a]);
     }
+    if (sel.shape_mode && sel.loft_station_idx >= 0) {
+        if (const auto* obj = doc::find_object(doc, sel.object_id); obj && !obj->is_folder()) {
+            if (const auto* grp = doc::find_group_by_cid(doc, obj->cid)) {
+                const auto op_roots = resolved_op_roots(*grp, sel);
+                if (op_roots.size() == 1u) {
+                    if (const auto* op = doc::find_op_recursive(grp->ops, op_roots[0]);
+                        op && doc::is_curve_op_type(op->type) && op->tube_struct_mode == doc::TubeStructMode::Loft &&
+                        static_cast<size_t>(sel.loft_station_idx) < op->tube_loft_stations.size()) {
+                        const auto& st = op->tube_loft_stations[static_cast<size_t>(sel.loft_station_idx)];
+                        doc::EvaluatedTubeWorldFrame wf{};
+                        if (doc::evaluate_tube_loft_station_world_frame(doc, obj->id, *op, st.u, st.roll_rad, wf) && wf.valid) {
+                            frame.axes_world[0] = norm3(wf.normal_world, frame.axes_world[0]);
+                            frame.axes_world[1] = norm3(wf.binormal_world, frame.axes_world[1]);
+                            frame.axes_world[2] = norm3(wf.tangent_world, frame.axes_world[2]);
+                            if (sel.loft_vert_idx >= 0 && static_cast<size_t>(sel.loft_vert_idx) < st.verts.size()) {
+                                const float rx = std::max(0.05f, wf.radius_mm * st.scale_x);
+                                const float ry = std::max(0.05f, wf.radius_mm * st.scale_y);
+                                const auto& vp = st.verts[static_cast<size_t>(sel.loft_vert_idx)];
+                                frame.origin_world = {
+                                    wf.pos_world[0] + wf.normal_world[0] * (vp[0] * rx) + wf.binormal_world[0] * (vp[1] * ry),
+                                    wf.pos_world[1] + wf.normal_world[1] * (vp[0] * rx) + wf.binormal_world[1] * (vp[1] * ry),
+                                    wf.pos_world[2] + wf.normal_world[2] * (vp[0] * rx) + wf.binormal_world[2] * (vp[1] * ry),
+                                };
+                            } else {
+                                frame.origin_world = wf.pos_world;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
     frame.valid = true;
     return frame;
 }
@@ -440,198 +828,485 @@ GizmoFrame compute_selection_world_frame(const doc::SceneDocument& doc,
 bool apply_selection_world_translation(doc::SceneDocument& doc,
                                        const doc::SelectionState& sel,
                                        const Vec3& delta_world) noexcept {
-    auto* obj = doc::find_object(doc, sel.object_id);
-    if (!obj) return false;
+    const auto hierarchy = doc::resolve_object_hierarchy(doc);
     const Mat3d y2z = doc.z_up_coords ? mat3d_yup_to_zup() : Mat3d{};
     const auto delta_doc = mat3d_mul_vec(y2z, {delta_world[0], delta_world[1], delta_world[2]});
 
-    if (!sel.shape_mode || sel.op_id == 0) {
-        obj->transform.t[0] += static_cast<float>(delta_doc[0]);
-        obj->transform.t[1] += static_cast<float>(delta_doc[1]);
-        obj->transform.t[2] += static_cast<float>(delta_doc[2]);
-        if (obj->has_pivot_t) {
-            obj->pivot_t[0] += static_cast<float>(delta_doc[0]);
-            obj->pivot_t[1] += static_cast<float>(delta_doc[1]);
-            obj->pivot_t[2] += static_cast<float>(delta_doc[2]);
-        }
-        obj->has_t = true;
-        return true;
-    }
+    auto* primary_obj = doc::find_object(doc, sel.object_id);
+    if (sel.shape_mode && primary_obj && !primary_obj->is_folder() &&
+        (sel.op_id != 0u || !sel.selected_op_ids.empty())) {
+        const auto* rinfo = doc::find_resolved_object(hierarchy, primary_obj->id);
+        if (!rinfo || rinfo->eff_locked) return false;
+        auto* grp = doc::find_group_by_cid(doc, primary_obj->cid);
+        if (!grp) return false;
+        const auto op_roots = resolved_op_roots(*grp, sel);
+        if (op_roots.empty()) return false;
 
-    auto* grp = doc::find_group_by_cid(doc, obj->cid);
-    auto* op = grp ? doc::find_op_recursive(grp->ops, sel.op_id) : nullptr;
-    if (!op) return false;
+        const doc::TransformTrs obj_wtr = rinfo->world_trs;
+        bool inv_ok = false;
+        const Mat3d R_obj_inv = mat3d_invert(mat3d_from_cols_f(obj_wtr.r), &inv_ok);
+        if (!inv_ok) return false;
+        const auto d_local = mat3d_mul_vec(R_obj_inv, delta_doc);
 
-    bool inv_ok = false;
-    const Mat3d R_obj_inv = mat3d_invert(mat3d_from_cols_f(obj->transform.r), &inv_ok);
-    if (!inv_ok) return false;
-    const auto d_local = mat3d_mul_vec(R_obj_inv, delta_doc);
-    const uint8_t mmask = effective_mirror_mask(sel, *op);
-    if (doc::is_curve_op_type(op->type) &&
-        sel.curve_point_idx >= 0 &&
-        static_cast<size_t>(sel.curve_point_idx) < op->curve_points.size()) {
-        std::array<double, 3> d_obj_unscaled{};
-        for (int a = 0; a < 3; ++a) {
-            const float s = (std::abs(obj->transform.s[a]) > 1e-4f) ? obj->transform.s[a] : 1.0f;
-            d_obj_unscaled[a] = d_local[a] / double(s);
-        }
-        Mat3d R_op = mat3d_from_cols_f(op->transform.r);
-        for (int a = 0; a < 3; ++a) {
-            if ((mmask & (1u << a)) != 0u) {
-                for (int c = 0; c < 3; ++c) {
-                    R_op.cols[c][a] = -R_op.cols[c][a];
+        if (op_roots.size() == 1u && sel.loft_station_idx >= 0) {
+            auto* op = doc::find_op_recursive(grp->ops, op_roots[0]);
+            if (op && doc::is_curve_op_type(op->type) && op->tube_struct_mode == doc::TubeStructMode::Loft &&
+                static_cast<size_t>(sel.loft_station_idx) < op->tube_loft_stations.size()) {
+                auto& st = op->tube_loft_stations[static_cast<size_t>(sel.loft_station_idx)];
+                doc::EvaluatedTubeWorldFrame wf{};
+                if (doc::evaluate_tube_loft_station_world_frame(doc, primary_obj->id, *op, st.u, st.roll_rad, wf) && wf.valid) {
+                    const float dx = dot3(delta_world, wf.normal_world);
+                    const float dy = dot3(delta_world, wf.binormal_world);
+                    const float dz = dot3(delta_world, wf.tangent_world);
+                    if (sel.loft_vert_idx >= 0 && static_cast<size_t>(sel.loft_vert_idx) < st.verts.size()) {
+                        const float rx = std::max(0.05f, wf.radius_mm * st.scale_x);
+                        const float ry = std::max(0.05f, wf.radius_mm * st.scale_y);
+                        auto& vp = st.verts[static_cast<size_t>(sel.loft_vert_idx)];
+                        vp[0] = std::clamp(vp[0] + dx / rx, -8.0f, 8.0f);
+                        vp[1] = std::clamp(vp[1] + dy / ry, -8.0f, 8.0f);
+                    } else {
+                        std::vector<doc::EvaluatedTubeWorldFrame> smp;
+                        double total_len = 20.0;
+                        if (doc::sample_tube_spine_world(doc, primary_obj->id, *op, 8u, smp) && smp.size() >= 2u) {
+                            total_len = 0.0;
+                            for (size_t i = 1u; i < smp.size(); ++i) {
+                                total_len += len3(sub3(smp[i].pos_world, smp[i - 1u].pos_world));
+                            }
+                            total_len = std::max(total_len, 1.0);
+                        }
+                        st.u = std::clamp(st.u + dz / static_cast<float>(total_len), 0.0f, 1.0f);
+                    }
+                    return true;
                 }
             }
         }
-        bool op_inv_ok = false;
-        const Mat3d R_op_inv = mat3d_invert(R_op, &op_inv_ok);
-        const auto d_curve = op_inv_ok ? mat3d_mul_vec(R_op_inv, d_obj_unscaled) : d_obj_unscaled;
-        auto& cp = op->curve_points[static_cast<size_t>(sel.curve_point_idx)];
-        cp.pos[0] += static_cast<float>(d_curve[0]);
-        cp.pos[1] += static_cast<float>(d_curve[1]);
-        if (op->curve_is_3d) {
-            cp.pos[2] += static_cast<float>(d_curve[2]);
-        } else if (!op->curve_points.empty()) {
-            cp.pos[2] = op->curve_points[0].pos[2];
+
+        if (op_roots.size() == 1u && (sel.curve_point_idx >= 0 || sel.bpoly_vert_idx >= 0)) {
+            auto* op = doc::find_op_recursive(grp->ops, op_roots[0]);
+            const bool is_curve_pt = op && doc::is_curve_op_type(op->type) && sel.curve_point_idx >= 0 &&
+                                     static_cast<size_t>(sel.curve_point_idx) < op->curve_points.size();
+            const bool is_bpoly_vt = op && op->type == "bpoly" && sel.bpoly_vert_idx >= 0;
+            if (is_curve_pt || is_bpoly_vt) {
+                const uint8_t mmask = effective_mirror_mask(sel, *op);
+                std::array<double, 3> d_obj_unscaled{};
+                for (int a = 0; a < 3; ++a) {
+                    const float s = (std::abs(obj_wtr.s[a]) > 1e-4f) ? obj_wtr.s[a] : 1.0f;
+                    d_obj_unscaled[a] = d_local[a] / double(s);
+                }
+                Mat3d R_op = mat3d_from_cols_f(op->transform.r);
+                for (int a = 0; a < 3; ++a) {
+                    if ((mmask & (1u << a)) != 0u) {
+                        for (int c = 0; c < 3; ++c) R_op.cols[c][a] = -R_op.cols[c][a];
+                    }
+                }
+                bool op_inv_ok = false;
+                const Mat3d R_op_inv = mat3d_invert(R_op, &op_inv_ok);
+                const auto d_curve = op_inv_ok ? mat3d_mul_vec(R_op_inv, d_obj_unscaled) : d_obj_unscaled;
+                if (is_curve_pt) {
+                    auto& cp = op->curve_points[static_cast<size_t>(sel.curve_point_idx)];
+                    cp.pos[0] += static_cast<float>(d_curve[0]);
+                    cp.pos[1] += static_cast<float>(d_curve[1]);
+                    if (op->curve_is_3d) cp.pos[2] += static_cast<float>(d_curve[2]);
+                    else if (!op->curve_points.empty()) cp.pos[2] = op->curve_points[0].pos[2];
+                    return true;
+                }
+                if (translate_bpoly_vertex(*op, sel.bpoly_vert_idx, d_curve[0], d_curve[1])) {
+                    return true;
+                }
+            }
         }
-        return true;
+
+        auto translate_tree = [&](const auto& self_fn, doc::CsgOpNode& op) -> void {
+            if (op.type == "group") {
+                for (auto& ch : op.children) self_fn(self_fn, ch);
+                return;
+            }
+            const uint8_t mmask = effective_mirror_mask(sel, op);
+            for (int a = 0; a < 3; ++a) {
+                const float s = (std::abs(obj_wtr.s[a]) > 1e-4f) ? obj_wtr.s[a] : 1.0f;
+                const double sign = ((mmask & (1u << a)) != 0u) ? -1.0 : 1.0;
+                op.transform.t[a] += static_cast<float>(sign * d_local[a]) / s;
+            }
+        };
+        bool any = false;
+        for (uint32_t oid : op_roots) {
+            if (auto* op = doc::find_op_recursive(grp->ops, oid)) {
+                translate_tree(translate_tree, *op);
+                any = true;
+            }
+        }
+        return any;
     }
-    for (int a = 0; a < 3; ++a) {
-        const float s = (std::abs(obj->transform.s[a]) > 1e-4f) ? obj->transform.s[a] : 1.0f;
-        const double sign = ((mmask & (1u << a)) != 0u) ? -1.0 : 1.0;
-        op->transform.t[a] += static_cast<float>(sign * d_local[a]) / s;
+
+    const auto obj_roots = resolved_object_roots(doc, sel);
+    bool any = false;
+    for (uint32_t oid : obj_roots) {
+        auto* obj = doc::find_object(doc, oid);
+        const auto* rinfo = doc::find_resolved_object(hierarchy, oid);
+        if (!obj || !rinfo || rinfo->eff_locked) continue;
+        if (rinfo->parent_id != 0u) {
+            const auto& pw = rinfo->parent_world_trs;
+            doc::TransformTrs next_w = rinfo->world_trs;
+            next_w.t[0] += static_cast<float>(delta_doc[0]);
+            next_w.t[1] += static_cast<float>(delta_doc[1]);
+            next_w.t[2] += static_cast<float>(delta_doc[2]);
+            const doc::TransformTrs local_new = doc::world_to_parent_local_transform(pw, next_w);
+            const std::array<float, 3> dl{
+                local_new.t[0] - obj->transform.t[0],
+                local_new.t[1] - obj->transform.t[1],
+                local_new.t[2] - obj->transform.t[2],
+            };
+            obj->transform.t = local_new.t;
+            if (obj->has_pivot_t) {
+                obj->pivot_t[0] += dl[0];
+                obj->pivot_t[1] += dl[1];
+                obj->pivot_t[2] += dl[2];
+            }
+        } else {
+            obj->transform.t[0] += static_cast<float>(delta_doc[0]);
+            obj->transform.t[1] += static_cast<float>(delta_doc[1]);
+            obj->transform.t[2] += static_cast<float>(delta_doc[2]);
+            if (obj->has_pivot_t) {
+                obj->pivot_t[0] += static_cast<float>(delta_doc[0]);
+                obj->pivot_t[1] += static_cast<float>(delta_doc[1]);
+                obj->pivot_t[2] += static_cast<float>(delta_doc[2]);
+            }
+        }
+        obj->has_t = true;
+        any = true;
     }
-    return true;
+    return any;
 }
 
 bool apply_selection_world_rotation_mat(doc::SceneDocument& doc,
                                         const doc::SelectionState& sel,
-                                        const Mat3d& R_delta_world) noexcept {
-    auto* obj = doc::find_object(doc, sel.object_id);
-    if (!obj) return false;
-
+                                        const Mat3d& R_delta_world,
+                                        const Vec3* pivot_world_override = nullptr) noexcept {
+    const auto hierarchy = doc::resolve_object_hierarchy(doc);
     const Mat3d z2y = doc.z_up_coords ? mat3d_zup_to_yup() : Mat3d{};
     const Mat3d y2z = doc.z_up_coords ? mat3d_yup_to_zup() : Mat3d{};
     const Mat3d R_delta_doc = mat3d_mul(y2z, mat3d_mul(R_delta_world, z2y));
 
-    if (!sel.shape_mode || sel.op_id == 0) {
-        const GizmoFrame cur_frame = compute_selection_world_frame(doc, sel, GizmoSpace::World);
-        const auto pivot_doc = mat3d_mul_vec(y2z, {cur_frame.origin_world[0], cur_frame.origin_world[1], cur_frame.origin_world[2]});
+    const Vec3 pivot_world = pivot_world_override
+        ? *pivot_world_override
+        : compute_selection_world_frame(doc, sel, GizmoSpace::World).origin_world;
+    const auto pivot_doc = mat3d_mul_vec(y2z, {pivot_world[0], pivot_world[1], pivot_world[2]});
+
+    auto* primary_obj = doc::find_object(doc, sel.object_id);
+    if (sel.shape_mode && primary_obj && !primary_obj->is_folder() &&
+        (sel.op_id != 0u || !sel.selected_op_ids.empty())) {
+        const auto* rinfo = doc::find_resolved_object(hierarchy, primary_obj->id);
+        if (!rinfo || rinfo->eff_locked) return false;
+        auto* grp = doc::find_group_by_cid(doc, primary_obj->cid);
+        if (!grp) return false;
+        const auto op_roots = resolved_op_roots(*grp, sel);
+        if (op_roots.empty()) return false;
+
+        const doc::TransformTrs obj_wtr = rinfo->world_trs;
+        const Mat3d R_obj = mat3d_from_cols_f(obj_wtr.r);
+        bool inv_ok = false;
+        const Mat3d R_obj_inv = mat3d_invert(R_obj, &inv_ok);
+        if (!inv_ok) return false;
+        const std::array<double, 3> T_obj{obj_wtr.t[0], obj_wtr.t[1], obj_wtr.t[2]};
+
+        auto rotate_tree = [&](const auto& self_fn, doc::CsgOpNode& op, bool allow_orbit) -> void {
+            if (op.type == "group") {
+                for (auto& ch : op.children) self_fn(self_fn, ch, true);
+                return;
+            }
+            const uint8_t mmask = effective_mirror_mask(sel, op);
+            if (allow_orbit) {
+                const std::array<double, 3> scaled_t{
+                    double(obj_wtr.s[0]) * (((mmask & 1u) != 0u) ? -double(op.transform.t[0]) : double(op.transform.t[0])),
+                    double(obj_wtr.s[1]) * (((mmask & 2u) != 0u) ? -double(op.transform.t[1]) : double(op.transform.t[1])),
+                    double(obj_wtr.s[2]) * (((mmask & 4u) != 0u) ? -double(op.transform.t[2]) : double(op.transform.t[2])),
+                };
+                const auto off = mat3d_mul_vec(R_obj, scaled_t);
+                const std::array<double, 3> p_doc{T_obj[0] + off[0], T_obj[1] + off[1], T_obj[2] + off[2]};
+                const std::array<double, 3> rel{p_doc[0] - pivot_doc[0], p_doc[1] - pivot_doc[1], p_doc[2] - pivot_doc[2]};
+                const auto rel_rot = mat3d_mul_vec(R_delta_doc, rel);
+                const std::array<double, 3> p_new_doc{pivot_doc[0] + rel_rot[0], pivot_doc[1] + rel_rot[1], pivot_doc[2] + rel_rot[2]};
+                const auto p_new_loc = mat3d_mul_vec(R_obj_inv, {p_new_doc[0] - T_obj[0], p_new_doc[1] - T_obj[1], p_new_doc[2] - T_obj[2]});
+                for (int a = 0; a < 3; ++a) {
+                    const double s = (std::abs(obj_wtr.s[a]) > 1e-4f) ? double(obj_wtr.s[a]) : 1.0;
+                    const double sign = ((mmask & (1u << a)) != 0u) ? -1.0 : 1.0;
+                    op.transform.t[a] = static_cast<float>(sign * (p_new_loc[a] / s));
+                }
+            }
+            Mat3d R_op = mat3d_from_cols_f(op.transform.r);
+            for (int a = 0; a < 3; ++a) {
+                if ((mmask & (1u << a)) != 0u) {
+                    for (int c = 0; c < 3; ++c) R_op.cols[c][a] = -R_op.cols[c][a];
+                }
+            }
+            Mat3d R_op_new = mat3d_mul(R_obj_inv, mat3d_mul(R_delta_doc, mat3d_mul(R_obj, R_op)));
+            for (int a = 0; a < 3; ++a) {
+                if ((mmask & (1u << a)) != 0u) {
+                    for (int c = 0; c < 3; ++c) R_op_new.cols[c][a] = -R_op_new.cols[c][a];
+                }
+            }
+            op.transform.r = mat3d_to_cols_f(R_op_new);
+        };
+
+        bool any = false;
+        const bool multi_or_override = (op_roots.size() > 1u) || (pivot_world_override != nullptr);
+        for (uint32_t oid : op_roots) {
+            if (auto* op = doc::find_op_recursive(grp->ops, oid)) {
+                rotate_tree(rotate_tree, *op, multi_or_override || op->type == "group");
+                any = true;
+            }
+        }
+        return any;
+    }
+
+    const auto obj_roots = resolved_object_roots(doc, sel);
+    bool any = false;
+    for (uint32_t oid : obj_roots) {
+        auto* obj = doc::find_object(doc, oid);
+        const auto* rinfo = doc::find_resolved_object(hierarchy, oid);
+        if (!obj || !rinfo || rinfo->eff_locked) continue;
+
+        doc::TransformTrs new_w = rinfo->world_trs;
         const std::array<double, 3> rel{
-            double(obj->transform.t[0]) - pivot_doc[0],
-            double(obj->transform.t[1]) - pivot_doc[1],
-            double(obj->transform.t[2]) - pivot_doc[2],
+            double(new_w.t[0]) - pivot_doc[0],
+            double(new_w.t[1]) - pivot_doc[1],
+            double(new_w.t[2]) - pivot_doc[2],
         };
         const auto rel_rot = mat3d_mul_vec(R_delta_doc, rel);
-        obj->transform.t[0] = static_cast<float>(pivot_doc[0] + rel_rot[0]);
-        obj->transform.t[1] = static_cast<float>(pivot_doc[1] + rel_rot[1]);
-        obj->transform.t[2] = static_cast<float>(pivot_doc[2] + rel_rot[2]);
-        const Mat3d R_new = mat3d_mul(R_delta_doc, mat3d_from_cols_f(obj->transform.r));
-        obj->transform.r = mat3d_to_cols_f(R_new);
+        new_w.t[0] = static_cast<float>(pivot_doc[0] + rel_rot[0]);
+        new_w.t[1] = static_cast<float>(pivot_doc[1] + rel_rot[1]);
+        new_w.t[2] = static_cast<float>(pivot_doc[2] + rel_rot[2]);
+        new_w.r = mat3d_to_cols_f(mat3d_mul(R_delta_doc, mat3d_from_cols_f(new_w.r)));
+
+        if (rinfo->parent_id != 0u) {
+            const doc::TransformTrs local_new = doc::world_to_parent_local_transform(rinfo->parent_world_trs, new_w);
+            obj->transform.t = local_new.t;
+            obj->transform.r = local_new.r;
+        } else {
+            obj->transform.t = new_w.t;
+            obj->transform.r = new_w.r;
+        }
         obj->has_t = true;
         obj->has_r = true;
-        return true;
+        any = true;
     }
-
-    auto* grp = doc::find_group_by_cid(doc, obj->cid);
-    auto* op = grp ? doc::find_op_recursive(grp->ops, sel.op_id) : nullptr;
-    if (!op) return false;
-
-    const Mat3d R_obj = mat3d_from_cols_f(obj->transform.r);
-    bool inv_ok = false;
-    const Mat3d R_obj_inv = mat3d_invert(R_obj, &inv_ok);
-    if (!inv_ok) return false;
-
-    Mat3d R_op = mat3d_from_cols_f(op->transform.r);
-    const uint8_t mmask = effective_mirror_mask(sel, *op);
-    for (int a = 0; a < 3; ++a) {
-        if ((mmask & (1u << a)) != 0u) {
-            for (int c = 0; c < 3; ++c) R_op.cols[c][a] = -R_op.cols[c][a];
-        }
-    }
-    Mat3d R_op_new = mat3d_mul(R_obj_inv, mat3d_mul(R_delta_doc, mat3d_mul(R_obj, R_op)));
-    for (int a = 0; a < 3; ++a) {
-        if ((mmask & (1u << a)) != 0u) {
-            for (int c = 0; c < 3; ++c) R_op_new.cols[c][a] = -R_op_new.cols[c][a];
-        }
-    }
-    op->transform.r = mat3d_to_cols_f(R_op_new);
-    return true;
+    return any;
 }
 
 bool apply_selection_world_rotation(doc::SceneDocument& doc,
                                     const doc::SelectionState& sel,
                                     const Vec3& axis_world,
-                                    float angle_rad) noexcept {
+                                    float angle_rad,
+                                    const Vec3* pivot_world_override) noexcept {
     if (std::abs(angle_rad) < 1e-7f) return false;
-    return apply_selection_world_rotation_mat(doc, sel, axis_angle_mat3d(axis_world, angle_rad));
+    if (sel.shape_mode && sel.loft_station_idx >= 0) {
+        if (auto* obj = doc::find_object(doc, sel.object_id); obj && !obj->is_folder()) {
+            const auto hierarchy = doc::resolve_object_hierarchy(doc);
+            const auto* rinfo = doc::find_resolved_object(hierarchy, obj->id);
+            if (!rinfo || rinfo->eff_locked) return false;
+            if (auto* grp = doc::find_group_by_cid(doc, obj->cid)) {
+                const auto op_roots = resolved_op_roots(*grp, sel);
+                if (op_roots.size() == 1u) {
+                    if (auto* op = doc::find_op_recursive(grp->ops, op_roots[0]);
+                        op && doc::is_curve_op_type(op->type) && op->tube_struct_mode == doc::TubeStructMode::Loft &&
+                        static_cast<size_t>(sel.loft_station_idx) < op->tube_loft_stations.size()) {
+                        auto& st = op->tube_loft_stations[static_cast<size_t>(sel.loft_station_idx)];
+                        doc::EvaluatedTubeWorldFrame wf{};
+                        if (doc::evaluate_tube_loft_station_world_frame(doc, obj->id, *op, st.u, st.roll_rad, wf) && wf.valid) {
+                            const float proj = dot3(axis_world, wf.tangent_world);
+                            st.roll_rad += (std::abs(proj) > 0.1f ? proj : 1.0f) * angle_rad;
+                            return true;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    return apply_selection_world_rotation_mat(doc, sel, axis_angle_mat3d(axis_world, angle_rad), pivot_world_override);
 }
 
 bool apply_selection_axis_scale(doc::SceneDocument& doc,
                                 const doc::SelectionState& sel,
                                 int axis_idx,
-                                float factor) noexcept {
-    auto* obj = doc::find_object(doc, sel.object_id);
-    if (!obj || !(factor > 0.01f)) return false;
+                                float factor,
+                                const Vec3* pivot_world_override) noexcept {
+    if (!(factor > 0.01f)) return false;
+    const auto hierarchy = doc::resolve_object_hierarchy(doc);
+    const Mat3d y2z = doc.z_up_coords ? mat3d_yup_to_zup() : Mat3d{};
+    const Vec3 pivot_world = pivot_world_override
+        ? *pivot_world_override
+        : compute_selection_world_frame(doc, sel, GizmoSpace::World).origin_world;
+    const auto pivot_doc = mat3d_mul_vec(y2z, {pivot_world[0], pivot_world[1], pivot_world[2]});
 
-    if (!sel.shape_mode || sel.op_id == 0) {
-        const bool force_uni = (obj->scale_policy == doc::KitbashScalePolicy::UniformOnly);
-        if (force_uni || axis_idx < 0 || axis_idx > 2) {
+    auto* primary_obj = doc::find_object(doc, sel.object_id);
+    if (sel.shape_mode && primary_obj && !primary_obj->is_folder() &&
+        (sel.op_id != 0u || !sel.selected_op_ids.empty())) {
+        const auto* rinfo = doc::find_resolved_object(hierarchy, primary_obj->id);
+        if (!rinfo || rinfo->eff_locked) return false;
+        auto* grp = doc::find_group_by_cid(doc, primary_obj->cid);
+        if (!grp) return false;
+        const auto op_roots = resolved_op_roots(*grp, sel);
+        if (op_roots.empty()) return false;
+
+        if (op_roots.size() == 1u && sel.loft_station_idx >= 0) {
+            auto* op = doc::find_op_recursive(grp->ops, op_roots[0]);
+            if (op && doc::is_curve_op_type(op->type) && op->tube_struct_mode == doc::TubeStructMode::Loft &&
+                static_cast<size_t>(sel.loft_station_idx) < op->tube_loft_stations.size()) {
+                auto& st = op->tube_loft_stations[static_cast<size_t>(sel.loft_station_idx)];
+                if (sel.loft_vert_idx >= 0 && static_cast<size_t>(sel.loft_vert_idx) < st.verts.size()) {
+                    float& vr = st.verts[static_cast<size_t>(sel.loft_vert_idx)][2];
+                    vr = std::clamp((vr > 1e-4f ? vr : 0.08f) * factor, 0.0f, 0.48f);
+                } else {
+                    if (axis_idx == 0) {
+                        st.scale_x = std::clamp(st.scale_x * factor, 0.05f, 20.0f);
+                    } else if (axis_idx == 1) {
+                        st.scale_y = std::clamp(st.scale_y * factor, 0.05f, 20.0f);
+                    } else {
+                        st.scale_x = std::clamp(st.scale_x * factor, 0.05f, 20.0f);
+                        st.scale_y = std::clamp(st.scale_y * factor, 0.05f, 20.0f);
+                    }
+                }
+                return true;
+            }
+        }
+
+        if (op_roots.size() == 1u && (sel.curve_point_idx >= 0 || sel.bpoly_vert_idx >= 0)) {
+            auto* op = doc::find_op_recursive(grp->ops, op_roots[0]);
+            if (op && sel.curve_point_idx >= 0 && doc::is_curve_op_type(op->type) &&
+                static_cast<size_t>(sel.curve_point_idx) < op->curve_points.size()) {
+                auto& cp = op->curve_points[static_cast<size_t>(sel.curve_point_idx)];
+                cp.radius_mm = std::clamp(cp.radius_mm * factor, 0.1f, 200.0f);
+                return true;
+            }
+            if (op && sel.bpoly_vert_idx >= 0 && op->type == "bpoly") {
+                if (scale_bpoly_vertex_radius(*op, sel.bpoly_vert_idx, factor)) return true;
+            }
+        }
+
+        const doc::TransformTrs obj_wtr = rinfo->world_trs;
+        const Mat3d R_obj = mat3d_from_cols_f(obj_wtr.r);
+        bool inv_ok = false;
+        const Mat3d R_obj_inv = mat3d_invert(R_obj, &inv_ok);
+        const std::array<double, 3> T_obj{obj_wtr.t[0], obj_wtr.t[1], obj_wtr.t[2]};
+
+        const bool force_uni = (op_roots.size() > 1u) ||
+            (doc::find_op_recursive(grp->ops, op_roots[0]) && doc::find_op_recursive(grp->ops, op_roots[0])->type == "group");
+        const int eff_ax = force_uni ? -1 : axis_idx;
+
+        auto scale_tree = [&](const auto& self_fn, doc::CsgOpNode& op, bool orbit_pos) -> void {
+            if (op.type == "group") {
+                for (auto& ch : op.children) self_fn(self_fn, ch, true);
+                return;
+            }
+            if (orbit_pos && inv_ok) {
+                const uint8_t mmask = effective_mirror_mask(sel, op);
+                const std::array<double, 3> scaled_t{
+                    double(obj_wtr.s[0]) * (((mmask & 1u) != 0u) ? -double(op.transform.t[0]) : double(op.transform.t[0])),
+                    double(obj_wtr.s[1]) * (((mmask & 2u) != 0u) ? -double(op.transform.t[1]) : double(op.transform.t[1])),
+                    double(obj_wtr.s[2]) * (((mmask & 4u) != 0u) ? -double(op.transform.t[2]) : double(op.transform.t[2])),
+                };
+                const auto off = mat3d_mul_vec(R_obj, scaled_t);
+                const std::array<double, 3> p_doc{T_obj[0] + off[0], T_obj[1] + off[1], T_obj[2] + off[2]};
+                const std::array<double, 3> p_new_doc{
+                    pivot_doc[0] + (p_doc[0] - pivot_doc[0]) * double(factor),
+                    pivot_doc[1] + (p_doc[1] - pivot_doc[1]) * double(factor),
+                    pivot_doc[2] + (p_doc[2] - pivot_doc[2]) * double(factor),
+                };
+                const auto p_new_loc = mat3d_mul_vec(R_obj_inv, {p_new_doc[0] - T_obj[0], p_new_doc[1] - T_obj[1], p_new_doc[2] - T_obj[2]});
+                for (int a = 0; a < 3; ++a) {
+                    const double s = (std::abs(obj_wtr.s[a]) > 1e-4f) ? double(obj_wtr.s[a]) : 1.0;
+                    const double sign = ((mmask & (1u << a)) != 0u) ? -1.0 : 1.0;
+                    op.transform.t[a] = static_cast<float>(sign * (p_new_loc[a] / s));
+                }
+            }
+            scale_single_leaf_op(op, eff_ax, factor);
+        };
+
+        bool any = false;
+        const bool multi = (op_roots.size() > 1u);
+        for (uint32_t oid : op_roots) {
+            if (auto* op = doc::find_op_recursive(grp->ops, oid)) {
+                scale_tree(scale_tree, *op, multi || op->type == "group");
+                any = true;
+            }
+        }
+        return any;
+    }
+
+    const auto obj_roots = resolved_object_roots(doc, sel);
+    if (obj_roots.empty()) return false;
+
+    std::vector<uint32_t> unlocked;
+    unlocked.reserve(obj_roots.size());
+    bool any_uniform_only = false;
+    bool aligned_axes = true;
+    Mat3d ref_R{};
+    bool has_ref_R = false;
+    for (uint32_t oid : obj_roots) {
+        const auto* obj = doc::find_object(doc, oid);
+        const auto* rinfo = doc::find_resolved_object(hierarchy, oid);
+        if (!obj || !rinfo || rinfo->eff_locked) continue;
+        unlocked.push_back(oid);
+        if (obj->scale_policy == doc::KitbashScalePolicy::UniformOnly || obj->is_folder()) {
+            any_uniform_only = true;
+        }
+        const Mat3d R_i = mat3d_from_cols_f(rinfo->world_trs.r);
+        if (!has_ref_R) {
+            ref_R = R_i;
+            has_ref_R = true;
+        } else {
+            for (int c = 0; c < 3; ++c) {
+                const double d = R_i.cols[c][0] * ref_R.cols[c][0] +
+                                 R_i.cols[c][1] * ref_R.cols[c][1] +
+                                 R_i.cols[c][2] * ref_R.cols[c][2];
+                if (std::abs(d) < 0.985) aligned_axes = false;
+            }
+        }
+    }
+    if (unlocked.empty()) return false;
+
+    const bool do_axial = (axis_idx >= 0 && axis_idx <= 2) &&
+        !any_uniform_only &&
+        (unlocked.size() == 1u || aligned_axes);
+
+    for (uint32_t oid : unlocked) {
+        auto* obj = doc::find_object(doc, oid);
+        const auto* rinfo = doc::find_resolved_object(hierarchy, oid);
+        if (!obj || !rinfo) continue;
+        doc::TransformTrs new_w = rinfo->world_trs;
+        if (!do_axial) {
             for (int a = 0; a < 3; ++a) {
-                obj->transform.s[a] = std::clamp(obj->transform.s[a] * factor, 0.05f, 100.0f);
+                new_w.s[a] = std::clamp(new_w.s[a] * factor, 0.05f, 100.0f);
+                if (unlocked.size() > 1u || pivot_world_override != nullptr) {
+                    new_w.t[a] = static_cast<float>(pivot_doc[a] + (double(new_w.t[a]) - pivot_doc[a]) * double(factor));
+                }
             }
         } else {
-            obj->transform.s[axis_idx] = std::clamp(obj->transform.s[axis_idx] * factor, 0.05f, 100.0f);
+            new_w.s[axis_idx] = std::clamp(new_w.s[axis_idx] * factor, 0.05f, 100.0f);
+            if (unlocked.size() > 1u) {
+                const std::array<double, 3> ax_dir = mat3d_from_cols_f(rinfo->world_trs.r).cols[axis_idx];
+                const std::array<double, 3> rel{
+                    double(new_w.t[0]) - pivot_doc[0],
+                    double(new_w.t[1]) - pivot_doc[1],
+                    double(new_w.t[2]) - pivot_doc[2],
+                };
+                const double proj = rel[0] * ax_dir[0] + rel[1] * ax_dir[1] + rel[2] * ax_dir[2];
+                const double shift = proj * (double(factor) - 1.0);
+                new_w.t[0] += static_cast<float>(ax_dir[0] * shift);
+                new_w.t[1] += static_cast<float>(ax_dir[1] * shift);
+                new_w.t[2] += static_cast<float>(ax_dir[2] * shift);
+            }
         }
+        if (rinfo->parent_id != 0u) {
+            const doc::TransformTrs local_new = doc::world_to_parent_local_transform(rinfo->parent_world_trs, new_w);
+            obj->transform.t = local_new.t;
+            obj->transform.s = local_new.s;
+        } else {
+            obj->transform.t = new_w.t;
+            obj->transform.s = new_w.s;
+        }
+        obj->has_t = true;
         obj->has_s = true;
-        return true;
-    }
-
-    auto* grp = doc::find_group_by_cid(doc, obj->cid);
-    auto* op = grp ? doc::find_op_recursive(grp->ops, sel.op_id) : nullptr;
-    if (!op) return false;
-
-    if (doc::is_curve_op_type(op->type) &&
-        sel.curve_point_idx >= 0 &&
-        static_cast<size_t>(sel.curve_point_idx) < op->curve_points.size()) {
-        auto& cp = op->curve_points[static_cast<size_t>(sel.curve_point_idx)];
-        cp.radius_mm = std::clamp(cp.radius_mm * factor, 0.1f, 200.0f);
-        return true;
-    }
-
-    const std::array<float, 3> prev_s = op->transform.s;
-    if (axis_idx < 0 || axis_idx > 2 || op->type == "gear") {
-        for (int a = 0; a < 3; ++a) {
-            op->transform.s[a] = std::clamp(op->transform.s[a] * factor, 0.05f, 2000.0f);
-        }
-    } else {
-        op->transform.s[axis_idx] = std::clamp(op->transform.s[axis_idx] * factor, 0.05f, 2000.0f);
-    }
-    if (op->type == "bpoly") {
-        const float fx = (prev_s[0] > 1e-4f) ? (op->transform.s[0] / prev_s[0]) : 1.0f;
-        const float fy = (prev_s[1] > 1e-4f) ? (op->transform.s[1] / prev_s[1]) : 1.0f;
-        doc::scale_bpoly_extra_fields(*op, fx, fy);
-    } else if (op->type == "gear") {
-        const float fz = (prev_s[2] > 1e-4f) ? (op->transform.s[2] / prev_s[2]) : factor;
-        const float fxy = (axis_idx == 2) ? 1.0f : factor;
-        const float ff = (axis_idx < 0 || axis_idx > 2) ? factor : fxy;
-        if (axis_idx != 2 || axis_idx < 0 || axis_idx > 2) {
-            op->gear.pitch_radius_mm *= ff;
-            op->gear.tooth_height_mm *= ff;
-            op->gear.bevel_mm *= ff;
-            op->gear.bore_radius_mm *= ff;
-            op->gear.hub_radius_mm *= ff;
-            op->gear.keyway_width_mm *= ff;
-            op->gear.keyway_depth_mm *= ff;
-            op->gear.web_inner_r_mm *= ff;
-            op->gear.web_outer_r_mm *= ff;
-            op->gear.lighten_hole_r_mm *= ff;
-        }
-        if (axis_idx == 2 || axis_idx < 0 || axis_idx > 2 || op->type == "gear") {
-            op->gear.thickness_mm *= fz;
-            op->gear.hub_thickness_mm *= fz;
-            op->gear.web_depth_mm *= fz;
-        }
     }
     return true;
 }
@@ -643,22 +1318,23 @@ bool world_to_op_local_point(const doc::SceneDocument& doc,
                              std::array<float, 3>& out_local,
                              uint8_t mirror_copy_mask) noexcept {
     const auto* obj = doc::find_object(doc, obj_id);
-    if (!obj) return false;
+    if (!obj || obj->is_folder()) return false;
     const auto* grp = doc::find_group_by_cid(doc, obj->cid);
     const auto* op = grp ? doc::find_op_recursive(grp->ops, op_id) : nullptr;
     if (!op) return false;
 
+    const doc::TransformTrs obj_wtr = doc::effective_object_world_transform(doc, obj_id);
     const Mat3d y2z = doc.z_up_coords ? mat3d_yup_to_zup() : Mat3d{};
     const auto p_doc = mat3d_mul_vec(y2z, {double(world_p[0]), double(world_p[1]), double(world_p[2])});
     const std::array<double, 3> T_obj{
-        double(obj->transform.t[0]),
-        double(obj->transform.t[1]),
-        double(obj->transform.t[2]),
+        double(obj_wtr.t[0]),
+        double(obj_wtr.t[1]),
+        double(obj_wtr.t[2]),
     };
     const std::array<double, 3> d_obj{p_doc[0] - T_obj[0], p_doc[1] - T_obj[1], p_doc[2] - T_obj[2]};
 
     bool obj_inv_ok = false;
-    const Mat3d R_obj_inv = mat3d_invert(mat3d_from_cols_f(obj->transform.r), &obj_inv_ok);
+    const Mat3d R_obj_inv = mat3d_invert(mat3d_from_cols_f(obj_wtr.r), &obj_inv_ok);
     if (!obj_inv_ok) return false;
     const auto p_in_obj = mat3d_mul_vec(R_obj_inv, d_obj);
 
@@ -671,7 +1347,7 @@ bool world_to_op_local_point(const doc::SceneDocument& doc,
 
     std::array<double, 3> p_unmirrored{};
     for (int a = 0; a < 3; ++a) {
-        const double s = (std::abs(obj->transform.s[a]) > 1e-4f) ? double(obj->transform.s[a]) : 1.0;
+        const double s = (std::abs(obj_wtr.s[a]) > 1e-4f) ? double(obj_wtr.s[a]) : 1.0;
         const double sign = ((mmask & (1u << a)) != 0u) ? -1.0 : 1.0;
         p_unmirrored[a] = sign * (p_in_obj[a] / s) - double(op->transform.t[a]);
     }
@@ -691,11 +1367,12 @@ bool op_local_to_world_point(const doc::SceneDocument& doc,
                              std::array<float, 3>& out_world,
                              uint8_t mirror_copy_mask) noexcept {
     const auto* obj = doc::find_object(doc, obj_id);
-    if (!obj) return false;
+    if (!obj || obj->is_folder()) return false;
     const auto* grp = doc::find_group_by_cid(doc, obj->cid);
     const auto* op = grp ? doc::find_op_recursive(grp->ops, op_id) : nullptr;
     if (!op) return false;
 
+    const doc::TransformTrs obj_wtr = doc::effective_object_world_transform(doc, obj_id);
     doc::SelectionState dummy_sel{};
     dummy_sel.object_id = obj_id;
     dummy_sel.op_id = op_id;
@@ -708,14 +1385,14 @@ bool op_local_to_world_point(const doc::SceneDocument& doc,
     std::array<double, 3> p_obj_scaled{};
     for (int a = 0; a < 3; ++a) {
         const double sign = ((mmask & (1u << a)) != 0u) ? -1.0 : 1.0;
-        p_obj_scaled[a] = double(obj->transform.s[a]) * sign * (double(op->transform.t[a]) + p_rot[a]);
+        p_obj_scaled[a] = double(obj_wtr.s[a]) * sign * (double(op->transform.t[a]) + p_rot[a]);
     }
-    const Mat3d R_obj = mat3d_from_cols_f(obj->transform.r);
+    const Mat3d R_obj = mat3d_from_cols_f(obj_wtr.r);
     const auto off = mat3d_mul_vec(R_obj, p_obj_scaled);
     const std::array<double, 3> p_doc{
-        double(obj->transform.t[0]) + off[0],
-        double(obj->transform.t[1]) + off[1],
-        double(obj->transform.t[2]) + off[2],
+        double(obj_wtr.t[0]) + off[0],
+        double(obj_wtr.t[1]) + off[1],
+        double(obj_wtr.t[2]) + off[2],
     };
     const Mat3d z2y = doc.z_up_coords ? mat3d_zup_to_yup() : Mat3d{};
     const auto p_w = mat3d_mul_vec(z2y, p_doc);
@@ -802,7 +1479,7 @@ uint32_t get_selection_array_count(const doc::SceneDocument& doc, const doc::Sel
 
 doc::ArraySpec* get_mutable_selection_array(doc::SceneDocument& doc, const doc::SelectionState& sel) noexcept {
     auto* obj = doc::find_object(doc, sel.object_id);
-    if (!obj) return nullptr;
+    if (!obj || obj->is_folder()) return nullptr;
     if (sel.shape_mode && sel.op_id != 0u) {
         auto* grp = doc::find_group_by_cid(doc, obj->cid);
         auto* op = grp ? doc::find_op_recursive(grp->ops, sel.op_id) : nullptr;
@@ -870,6 +1547,7 @@ void StudioGizmo::reset_drag() noexcept {
     has_drag_start_point_ = false;
     last_feedback_angle_deg_ = 0.0f;
     drag_feedback_text_[0] = '\0';
+    active_drag_delta_world_ = {0.0f, 0.0f, 0.0f};
     array_drag_active_ = false;
     array_drag_has_end_ = false;
     array_drag_last_delta_world_ = {0.0f, 0.0f, 0.0f};
@@ -908,9 +1586,9 @@ bool StudioGizmo::begin_surface_drag(GizmoHandle mode,
     if (mode != GizmoHandle::SurfaceMicroRotate && mode != GizmoHandle::SurfaceFreeMove) {
         return false;
     }
-    if (!sel.object_id) return false;
+    if (sel.object_id == 0u && sel.selected_object_ids.empty()) return false;
     const GizmoSpace eff_space = (tool_ == GizmoTool::Scale) ? GizmoSpace::Local : space_;
-    GizmoFrame frame = compute_selection_world_frame(doc, sel, eff_space);
+    GizmoFrame frame = compute_selection_world_frame(doc, sel, eff_space, pivot_mode_);
     if (!frame.valid) return false;
     frame.axes_world = resolved_axes(frame, cam);
 
@@ -920,6 +1598,7 @@ bool StudioGizmo::begin_surface_drag(GizmoHandle mode,
     drag_sel_ = sel;
     drag_start_frame_ = frame;
     drag_start_mouse_ = start_mouse;
+    active_drag_delta_world_ = {0.0f, 0.0f, 0.0f};
     has_drag_start_point_ = true;
     last_feedback_angle_deg_ = 0.0f;
     drag_feedback_text_[0] = '\0';
@@ -947,7 +1626,8 @@ GizmoHandle StudioGizmo::hit_test(const GizmoFrame& frame,
                                   const sdf_engine::CameraView& cam,
                                   const StudioViewportRect& vp,
                                   float mouse_x,
-                                  float mouse_y) const noexcept {
+                                  float mouse_y,
+                                  bool suppress_uniform_center) const noexcept {
     if (!frame.valid || vp.w <= 4.0f || vp.h <= 4.0f) return GizmoHandle::None;
     ImVec2 center_px{};
     if (!project_world_to_screen(cam, vp, frame.origin_world, center_px)) {
@@ -1006,7 +1686,7 @@ GizmoHandle StudioGizmo::hit_test(const GizmoFrame& frame,
 
     // Center uniform box (Screen Move in Translate/Composite, Uniform Scale in Scale)
     if (std::hypot(mouse.x - center_px.x, mouse.y - center_px.y) <= (kHitThresholdPx - 1.0f)) {
-        return GizmoHandle::UniformCenter;
+        return suppress_uniform_center ? GizmoHandle::None : GizmoHandle::UniformCenter;
     }
 
     // Explicit tip cube hit test in Scale mode so end handles are effortless to grab
@@ -1135,9 +1815,10 @@ GizmoUpdateResult StudioGizmo::update_and_draw(ImDrawList* draw_list,
                                               const StudioViewportRect& vp,
                                               bool viewport_hovered,
                                               doc::SceneDocument& doc,
-                                              const doc::SelectionState& sel) {
+                                              const doc::SelectionState& sel,
+                                              bool suppress_uniform_center) {
     GizmoUpdateResult res{};
-    if (!sel.object_id) {
+    if (sel.object_id == 0u && sel.selected_object_ids.empty()) {
         reset_drag();
         hovered_handle_ = GizmoHandle::None;
         return res;
@@ -1145,7 +1826,9 @@ GizmoUpdateResult StudioGizmo::update_and_draw(ImDrawList* draw_list,
 
     // Scale always uses local axes
     const GizmoSpace eff_space = (tool_ == GizmoTool::Scale) ? GizmoSpace::Local : space_;
-    GizmoFrame frame = compute_selection_world_frame(doc, sel, eff_space);
+    GizmoFrame frame = (active_handle_ != GizmoHandle::None && drag_start_frame_.valid)
+        ? drag_start_frame_
+        : compute_selection_world_frame(doc, sel, eff_space, pivot_mode_);
     if (!frame.valid) {
         reset_drag();
         hovered_handle_ = GizmoHandle::None;
@@ -1157,7 +1840,8 @@ GizmoUpdateResult StudioGizmo::update_and_draw(ImDrawList* draw_list,
     const ImVec2 mouse = io.MousePos;
 
     if (active_handle_ == GizmoHandle::None) {
-        hovered_handle_ = viewport_hovered ? hit_test(frame, cam, vp, mouse.x, mouse.y) : GizmoHandle::None;
+        hovered_handle_ = viewport_hovered ? hit_test(frame, cam, vp, mouse.x, mouse.y, suppress_uniform_center)
+                                           : GizmoHandle::None;
         res.hovered = (hovered_handle_ != GizmoHandle::None);
         if (hovered_handle_ != GizmoHandle::None && viewport_hovered && ImGui::IsMouseClicked(ImGuiMouseButton_Left)) {
             active_handle_ = hovered_handle_;
@@ -1168,10 +1852,11 @@ GizmoUpdateResult StudioGizmo::update_and_draw(ImDrawList* draw_list,
             has_drag_start_point_ = false;
             last_feedback_angle_deg_ = 0.0f;
             drag_feedback_text_[0] = '\0';
+            active_drag_delta_world_ = {0.0f, 0.0f, 0.0f};
 
             const bool is_scale = is_scale_handle(tool_, active_handle_);
             const bool is_rot = is_rotation_handle(tool_, active_handle_);
-            const bool editing_curve_pt = sel.shape_mode && sel.curve_point_idx >= 0;
+            const bool editing_curve_pt = sel.shape_mode && (sel.curve_point_idx >= 0 || sel.bpoly_vert_idx >= 0 || sel.loft_station_idx >= 0);
             array_drag_active_ = io.KeyShift && !is_scale && !editing_curve_pt;
             array_drag_has_end_ = false;
             array_drag_last_delta_world_ = {0.0f, 0.0f, 0.0f};
@@ -1265,7 +1950,7 @@ GizmoUpdateResult StudioGizmo::update_and_draw(ImDrawList* draw_list,
                 std::snprintf(drag_feedback_text_, sizeof(drag_feedback_text_), "Micro %.1f deg", tot_deg);
                 if (std::hypot(yaw, pitch) > 1e-6f) {
                     const Mat3d R_delta = mat3d_mul(axis_angle_mat3d(cam.up, yaw), axis_angle_mat3d(cam.right, pitch));
-                    changed = apply_selection_world_rotation_mat(next_doc, drag_sel_, R_delta);
+                    changed = apply_selection_world_rotation_mat(next_doc, drag_sel_, R_delta, &drag_start_frame_.origin_world);
                 }
             } else if (active_handle_ == GizmoHandle::SurfaceFreeMove) {
                 const float dx_px = mouse.x - drag_start_mouse_.x;
@@ -1295,6 +1980,7 @@ GizmoUpdateResult StudioGizmo::update_and_draw(ImDrawList* draw_list,
                     changed = apply_selection_array_linear(next_doc, drag_sel_, array_drag_count_, delta);
                 } else {
                     std::snprintf(drag_feedback_text_, sizeof(drag_feedback_text_), "Free %.1f mm", len3(delta));
+                    active_drag_delta_world_ = delta;
                     changed = apply_selection_world_translation(next_doc, drag_sel_, delta);
                 }
             } else if (active_handle_ == GizmoHandle::RotScreen) {
@@ -1322,8 +2008,7 @@ GizmoUpdateResult StudioGizmo::update_and_draw(ImDrawList* draw_list,
                         } else {
                             std::snprintf(drag_feedback_text_, sizeof(drag_feedback_text_),
                                           micro ? "Micro %+.2f deg" : "Screen %+.1f deg", last_feedback_angle_deg_);
-                            apply_selection_world_rotation(next_doc, drag_sel_, neg_fwd, angle);
-                            changed = true;
+                            changed = apply_selection_world_rotation(next_doc, drag_sel_, neg_fwd, angle, &drag_start_frame_.origin_world);
                         }
                     }
                 }
@@ -1370,8 +2055,7 @@ GizmoUpdateResult StudioGizmo::update_and_draw(ImDrawList* draw_list,
                         } else {
                             std::snprintf(drag_feedback_text_, sizeof(drag_feedback_text_),
                                           micro ? "Micro %+.2f deg" : "Rot %+.1f deg", last_feedback_angle_deg_);
-                            apply_selection_world_rotation(next_doc, drag_sel_, axis_dir, angle);
-                            changed = true;
+                            changed = apply_selection_world_rotation(next_doc, drag_sel_, axis_dir, angle, &drag_start_frame_.origin_world);
                         }
                     }
                 }
@@ -1382,7 +2066,7 @@ GizmoUpdateResult StudioGizmo::update_and_draw(ImDrawList* draw_list,
                     const float dy_px = (mouse.x - drag_start_mouse_.x) - (mouse.y - drag_start_mouse_.y);
                     factor = std::max(0.1f, 1.0f + dy_px * 0.005f * fine);
                     if (snap && scale_snap > 1e-4f) factor = std::max(scale_snap, std::round(factor / scale_snap) * scale_snap);
-                    apply_selection_axis_scale(next_doc, drag_sel_, -1, factor);
+                    apply_selection_axis_scale(next_doc, drag_sel_, -1, factor, &drag_start_frame_.origin_world);
                     std::snprintf(drag_feedback_text_, sizeof(drag_feedback_text_), "Scale x%.2f", factor);
                     changed = true;
                 } else {
@@ -1398,7 +2082,7 @@ GizmoUpdateResult StudioGizmo::update_and_draw(ImDrawList* draw_list,
 
                         int doc_ax = ax;
                         if (eff_space != GizmoSpace::Local || space_ == GizmoSpace::Screen) {
-                            const GizmoFrame local_f = compute_selection_world_frame(drag_base_doc_, drag_sel_, GizmoSpace::Local);
+                            const GizmoFrame local_f = compute_selection_world_frame(drag_base_doc_, drag_sel_, GizmoSpace::Local, pivot_mode_);
                             if (local_f.valid) {
                                 float best_dot = -1.0f;
                                 for (int b = 0; b < 3; ++b) {
@@ -1410,7 +2094,7 @@ GizmoUpdateResult StudioGizmo::update_and_draw(ImDrawList* draw_list,
                                 }
                             }
                         }
-                        apply_selection_axis_scale(next_doc, drag_sel_, doc_ax, factor);
+                        apply_selection_axis_scale(next_doc, drag_sel_, doc_ax, factor, &drag_start_frame_.origin_world);
                         std::snprintf(drag_feedback_text_, sizeof(drag_feedback_text_), "Scale x%.2f", factor);
                         changed = true;
                     }
@@ -1454,6 +2138,7 @@ GizmoUpdateResult StudioGizmo::update_and_draw(ImDrawList* draw_list,
                         apply_selection_array_linear(next_doc, drag_sel_, array_drag_count_, delta);
                     } else {
                         std::snprintf(drag_feedback_text_, sizeof(drag_feedback_text_), "Move %.1f mm", len3(delta));
+                        active_drag_delta_world_ = delta;
                         apply_selection_world_translation(next_doc, drag_sel_, delta);
                     }
                 }
@@ -1471,7 +2156,15 @@ GizmoUpdateResult StudioGizmo::update_and_draw(ImDrawList* draw_list,
 
     // Draw 3D gizmo overlay on viewport ImDrawList
     if (draw_list) {
-        GizmoFrame draw_frame = compute_selection_world_frame(doc, sel, eff_space);
+        GizmoFrame draw_frame = (active_handle_ != GizmoHandle::None && drag_start_frame_.valid)
+            ? drag_start_frame_
+            : compute_selection_world_frame(doc, sel, eff_space, pivot_mode_);
+        if (active_handle_ != GizmoHandle::None &&
+            !is_rotation_handle(tool_, active_handle_) &&
+            !is_scale_handle(tool_, active_handle_) &&
+            !array_drag_active_) {
+            draw_frame.origin_world = add3(drag_start_frame_.origin_world, active_drag_delta_world_);
+        }
         draw_frame.axes_world = resolved_axes(draw_frame, cam);
         ImVec2 c_px{};
         if (draw_frame.valid && project_world_to_screen(cam, vp, draw_frame.origin_world, c_px)) {

@@ -21,6 +21,7 @@
 #include <span>
 #include <string>
 #include <thread>
+#include <unordered_set>
 #include <vector>
 
 namespace sdf_studio {
@@ -37,7 +38,8 @@ enum class LeftPanelTab : int {
     Create = 1,
     Sculpt = 2,
     View = 3,
-    Browser = 4
+    Browser = 4,
+    Rig = 5
 };
 
 enum class RightModelTab : int {
@@ -89,10 +91,17 @@ public:
 
     // P5.2: Pick, выделение, Tab World/Shape, операции инстансов и Undo/Redo
     void select_object(uint32_t object_id, uint32_t op_id = 0) noexcept;
+    void select_object_multi(uint32_t object_id, bool shift, bool ctrl) noexcept;
+    void select_op_multi(uint32_t op_id, bool shift, bool ctrl) noexcept;
     void set_shape_mode(bool enabled) noexcept;
     void toggle_shape_mode() noexcept;
-    const doc::PickMapping* pick_at_engine_pixel(uint32_t px, uint32_t py);
-    const doc::PickMapping* pick_at_viewport_pos(float mouse_x, float mouse_y);
+    const doc::PickMapping* pick_at_engine_pixel(uint32_t px, uint32_t py, bool shift = false, bool ctrl = false);
+    const doc::PickMapping* pick_at_viewport_pos(float mouse_x, float mouse_y, bool shift = false, bool ctrl = false);
+    bool create_folder_from_selection(bool empty_only = false);
+    bool ungroup_selected_folder();
+    bool center_selected_folder_pivot();
+    bool group_selected_ops_in_stack(const std::string& mode = "", float blend_mm = 0.0f);
+    bool ungroup_selected_stack_group();
 
     bool make_selected_unique();
     bool duplicate_selected_object();
@@ -143,8 +152,17 @@ public:
     bool uniform_scale_lock() const noexcept { return uniform_size_lock_; }
     void set_lock_origin(bool locked) noexcept { lock_origin_ = locked; }
     bool lock_origin() const noexcept { return lock_origin_; }
-    int32_t selected_bpoly_vertex() const noexcept { return bpoly_vert_idx_; }
-    void set_selected_bpoly_vertex(int32_t idx) noexcept { bpoly_vert_idx_ = idx; }
+    int32_t selected_bpoly_vertex() const noexcept { return sel_.bpoly_vert_idx; }
+    void set_selected_bpoly_vertex(int32_t idx) noexcept { sel_.bpoly_vert_idx = idx; }
+    doc::CurveEditSubMode tube_sub_mode() const noexcept { return sel_.tube_sub_mode; }
+    void set_tube_sub_mode(doc::CurveEditSubMode mode) noexcept;
+    int32_t selected_loft_station() const noexcept { return sel_.loft_station_idx; }
+    void set_selected_loft_station(int32_t idx) noexcept;
+    int32_t selected_loft_vertex() const noexcept { return sel_.loft_vert_idx; }
+    void set_selected_loft_vertex(int32_t idx) noexcept { sel_.loft_vert_idx = idx; }
+    bool is_unselected_overlay_point_hovered(const sdf_engine::CameraView& cam_view,
+                                             const StudioViewportRect& vp,
+                                             ImVec2 mouse_pos) const noexcept;
 
     // Wave 4 (P-034.4): Interactive View Cube, 3D Ruler, Render Mode Overlays (rm_wire/rm_mir/rm_gd/rm_bo) & Project Browser
     void set_show_wireframe(bool enabled) noexcept { overlay_cfg_.show_wireframe = enabled; }
@@ -298,7 +316,7 @@ private:
     void draw_top_toolbar();
     void draw_outliner_panel(float body_h);
     void draw_shared_target_stack(float child_h);
-    void draw_op_node_tree(doc::GroupDef& grp, doc::CsgOpNode& op, int depth, int* pending_act = nullptr);
+    void draw_op_node_tree(doc::GroupDef& grp, doc::CsgOpNode& op, int depth, int* pending_act = nullptr, int scope_depth = 0);
     void draw_inspector_panel(float body_h);
     void draw_sculpt_quick_hud(const StudioViewportRect& vp);
     void draw_status_bar(float status_h);
@@ -334,6 +352,11 @@ private:
                                              const StudioViewportRect& vp,
                                              bool viewport_hovered,
                                              bool gizmo_busy);
+    bool draw_loft_sections_overlay_and_handle_input(ImDrawList* dl,
+                                                     const sdf_engine::CameraView& cam_view,
+                                                     const StudioViewportRect& vp,
+                                                     bool viewport_hovered,
+                                                     bool gizmo_busy);
     bool draw_view_cube_and_handle_input(ImDrawList* dl,
                                          const sdf_engine::CameraView& cam_view,
                                          const StudioViewportRect& vp,
@@ -484,7 +507,13 @@ private:
     int ref_plane_slot_ = 0;
     bool enable_hq_shadows_ = false;
     bool curve_pt_snap_dragging_ = false;
+    bool curve_pt_free_dragging_ = false;
+    bool curve_pt_press_armed_ = false;
     int32_t curve_pt_drag_idx_ = -1;
+    int32_t curve_pt_press_idx_ = -1;
+    ImVec2 curve_pt_press_pos_{};
+    std::array<float, 3> curve_pt_press_plane_n_{0.0f, 0.0f, 1.0f};
+    std::array<float, 3> curve_pt_press_plane_p_{0.0f, 0.0f, 0.0f};
     bool eyedropper_armed_ = false;
 
     // Wave 2 (P-034.2): Progressive HDR Path Render state & MagicaCSG Matter/Light/Camera/Image tabs
@@ -504,9 +533,21 @@ private:
     uint32_t align_target_obj_id_ = 0u;
     int ref_dim_axis_ = 0;
     float ref_dim_target_mm_ = 40.0f;
-    int32_t bpoly_vert_idx_ = 0;
     bool bpoly_vert_dragging_ = false;
     bool bpoly_fillet_dragging_ = false;
+    bool bpoly_vert_press_armed_ = false;
+    bool bpoly_fillet_press_armed_ = false;
+    int32_t bpoly_press_idx_ = -1;
+    ImVec2 bpoly_press_pos_{};
+    bool vp_point_deselect_armed_ = false;
+    ImVec2 vp_point_deselect_press_pos_{};
+    bool loft_vert_dragging_ = false;
+    bool loft_vert_press_armed_ = false;
+    int32_t loft_press_station_ = -1;
+    int32_t loft_press_vert_ = -1;
+    ImVec2 loft_press_pos_{};
+    doc::EvaluatedTubeWorldFrame loft_drag_frame_{};
+    std::array<float, 3> loft_drag_plane_n_{0.0f, 0.0f, 1.0f};
 
     // Wave 4 (P-034.4): Interactive View Cube, 3D Ruler, Bounds Outline & Project Browser state
     bool show_bounds_outline_ = false;
@@ -570,6 +611,17 @@ private:
     bool prev_want_text_input_ = false;
     bool confirm_new_doc_open_ = false;
     bool kitbash_match_active_res_ = true;
+
+    // P-043: Hierarchy collapse state, Shift/Ctrl anchors & Multi-selection delta inspector
+    std::unordered_set<uint32_t> collapsed_folder_ids_;
+    std::unordered_set<uint32_t> collapsed_stack_op_ids_;
+    uint32_t obj_sel_anchor_id_ = 0u;
+    uint32_t op_sel_anchor_id_ = 0u;
+    doc::SceneDocument multi_delta_base_doc_{};
+    bool multi_delta_active_ = false;
+    std::array<float, 3> multi_delta_t_{0.0f, 0.0f, 0.0f};
+    std::array<float, 3> multi_delta_r_deg_{0.0f, 0.0f, 0.0f};
+    float multi_delta_s_ = 1.0f;
 };
 
 } // namespace sdf_studio

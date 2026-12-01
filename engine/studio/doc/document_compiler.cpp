@@ -943,8 +943,9 @@ bool compile_tube_curve_op(const SceneDocument& doc,
 
     // 3) Build TubeStyleBlock in gContours
     uint32_t sec_kind_u = static_cast<uint32_t>(std::clamp<int>(static_cast<int>(eff_node.tube_section), 0, 4));
+    const uint32_t struct_mode_u = static_cast<uint32_t>(std::clamp<int>(static_cast<int>(eff_node.tube_struct_mode), 0, 3));
     ContourBuildResult custom_xsec{};
-    if (sec_kind_u == 4u) {
+    if (struct_mode_u != 3u && sec_kind_u == 4u) {
         custom_xsec = build_custom_loops_contour(eff_node.tube_section_verts, eff_node.tube_section_holes, 1.0, 1.0, false);
         if (!custom_xsec.valid || custom_xsec.segments.empty() || custom_xsec.segments.size() > 256u) {
             sec_kind_u = 0u;
@@ -954,7 +955,7 @@ bool compile_tube_curve_op(const SceneDocument& doc,
     const float rib_P = std::max(0.0f, eff_node.tube_corrugation.period_mm * mean_obj_s);
     const float rib_A = std::max(0.0f, eff_node.tube_corrugation.amp_mm * mean_obj_s);
     const float rib_duty = std::clamp(eff_node.tube_corrugation.crest_duty, 0.12f, 0.88f);
-    const bool has_rib = (eff_node.tube_corrugation.enabled && rib_P > 1e-4f && rib_A > 1e-4f);
+    const bool has_rib = (struct_mode_u == 0u) && (eff_node.tube_corrugation.enabled && rib_P > 1e-4f && rib_A > 1e-4f);
     uint32_t rib_style_u = has_rib ? (1u + static_cast<uint32_t>(std::clamp<int>(static_cast<int>(eff_node.tube_corrugation.style), 0, 3))) : 0u;
     std::vector<sdf_engine::ContourSegGPU> prof_segs;
     if (rib_style_u == 4u) {
@@ -964,56 +965,157 @@ bool compile_tube_curve_op(const SceneDocument& doc,
             prof_segs.clear();
         }
     }
-    const uint32_t struct_mode_u = static_cast<uint32_t>(std::clamp<int>(static_cast<int>(eff_node.tube_struct_mode), 0, 2));
     const uint32_t sec_sides = std::clamp<uint32_t>(eff_node.tube_section_sides, 3u, 64u);
     const float sec_aspect = std::clamp(eff_node.tube_section_aspect, 0.1f, 10.0f);
     const float sec_round = std::clamp(eff_node.tube_section_round, 0.0f, 1.0f);
     const float sec_wall_mm = std::max(0.0f, eff_node.tube_section_wall_mm * mean_obj_s);
     const uint32_t bundle_n = std::clamp<uint32_t>(eff_node.tube_bundle_count, 2u, 24u);
     const uint32_t bundle_lay = std::min<uint32_t>(eff_node.tube_bundle_layout, 2u);
-    const bool has_st3 = (struct_mode_u == 2u && bundle_lay == 2u);
+    const bool has_st3 = (struct_mode_u == 2u && bundle_lay == 2u) || (struct_mode_u == 3u);
     const uint32_t flags23 =
         (sec_kind_u & 7u) | ((sec_sides - 3u) << 3u) | ((rib_style_u & 7u) << 9u) |
         ((struct_mode_u & 3u) << 12u) | ((bundle_n & 63u) << 14u) |
         ((bundle_lay & 3u) << 20u) | ((eff_node.tube_coil_flat_ends ? 1u : 0u) << 22u) |
         ((has_st3 ? 1u : 0u) << 23u);
 
-    const float p_coil_or_twist = (struct_mode_u == 1u)
-        ? (std::max(0.2f, eff_node.tube_coil_pitch_mm) * mean_obj_s)
-        : (eff_node.tube_bundle_twist_mm * mean_obj_s);
-    const float p_wire_or_gap = (struct_mode_u == 1u)
-        ? (std::max(0.05f, eff_node.tube_coil_wire_r_mm) * mean_obj_s)
-        : (std::max(0.0f, eff_node.tube_bundle_gap_mm) * mean_obj_s);
-    const uint32_t xsec_cnt = static_cast<uint32_t>(custom_xsec.segments.size());
-    const uint32_t prof_cnt = static_cast<uint32_t>(prof_segs.size());
-
     std::vector<sdf_engine::ContourSegGPU> style_segs;
-    style_segs.reserve((has_st3 ? 4u : 3u) + xsec_cnt + prof_cnt);
-    style_segs.push_back({static_cast<float>(flags23), sec_aspect, sec_round, sec_wall_mm});
-    style_segs.push_back({rib_P, rib_A, rib_duty, static_cast<float>(total_len)});
-    style_segs.push_back({p_coil_or_twist, p_wire_or_gap, eff_node.tube_corrugation.phase_rad,
-                          static_cast<float>(xsec_cnt + 4096u * prof_cnt)});
-    if (has_st3) {
-        style_segs.push_back({eff_node.tube_bundle_sub_twist_mm * mean_obj_s,
-                              std::max(0.0f, eff_node.tube_bundle_sub_gap_mm) * mean_obj_s, 0.0f, 0.0f});
+    float xsec_norm_pad = 1.05f;
+    float loft_max_ext = 1.0f;
+    if (struct_mode_u == 3u) {
+        CsgOpNode loft_tmp = eff_node;
+        ensure_default_loft_stations(loft_tmp);
+        normalize_loft_stations(loft_tmp, nullptr);
+        const uint32_t loft_cnt = static_cast<uint32_t>(std::min<size_t>(loft_tmp.tube_loft_stations.size(), kMaxLoftStations));
+        std::vector<ContourBuildResult> station_contours(loft_cnt);
+        std::vector<float> st_max_ext(loft_cnt, 1.0f);
+        uint32_t total_seg_f4 = 0u;
+        for (uint32_t k = 0u; k < loft_cnt; ++k) {
+            const auto& st = loft_tmp.tube_loft_stations[k];
+            station_contours[k] = build_loft_station_contour(st.verts, st.round_v);
+            float local_ext = 0.25f;
+            for (const auto& s : station_contours[k].segments) {
+                local_ext = std::max(local_ext, std::hypot(s.ax, s.ay));
+                local_ext = std::max(local_ext, std::hypot(s.bx, s.by));
+            }
+            const float eff_ext = local_ext * std::max(st.scale_x, st.scale_y);
+            st_max_ext[k] = eff_ext;
+            loft_max_ext = std::max(loft_max_ext, eff_ext);
+            total_seg_f4 += static_cast<uint32_t>(station_contours[k].segments.size());
+        }
+
+        auto eval_station_host_ring = [&](uint32_t ki, float qx, float qy, float r_ref) -> float {
+            const auto& st = loft_tmp.tube_loft_stations[ki];
+            const float cs = std::cos(st.roll_rad), sn = std::sin(st.roll_rad);
+            const float qxr = qx * cs + qy * sn;
+            const float qyr = -qx * sn + qy * cs;
+            const float rx = std::max(r_ref * st.scale_x, 1e-4f);
+            const float ry = std::max(r_ref * st.scale_y, 1e-4f);
+            const float rmin = std::min(rx, ry);
+            const float nx = qxr / rx, ny = qyr / ry;
+            float d2 = 1.0e20f;
+            uint32_t parity = 0u;
+            for (const auto& sg : station_contours[ki].segments) {
+                const float ex = sg.bx - sg.ax, ey = sg.by - sg.ay;
+                const float wx = nx - sg.ax, wy = ny - sg.ay;
+                const float ee = ex * ex + ey * ey;
+                const float h = (ee > 1e-10f) ? std::clamp((wx * ex + wy * ey) / ee, 0.0f, 1.0f) : 0.0f;
+                const float ddx = wx - ex * h, ddy = wy - ey * h;
+                d2 = std::min(d2, ddx * ddx + ddy * ddy);
+                if ((sg.ay > ny) != (sg.by > ny)) {
+                    const float cx = sg.ax + (ny - sg.ay) * (sg.bx - sg.ax) / (sg.by - sg.ay);
+                    if (nx < cx) parity ^= 1u;
+                }
+            }
+            return rmin * ((parity != 0u) ? -1.0f : 1.0f) * std::sqrt(std::max(d2, 0.0f));
+        };
+
+        double max_axial_slope = 0.0;
+        const size_t n_pairs = (closed && loft_cnt >= 2u) ? loft_cnt : (loft_cnt > 1u ? loft_cnt - 1u : 0u);
+        for (size_t pi = 0u; pi < n_pairs; ++pi) {
+            const uint32_t k0 = static_cast<uint32_t>(pi);
+            const uint32_t k1 = static_cast<uint32_t>((pi + 1u) % loft_cnt);
+            const auto& sa = loft_tmp.tube_loft_stations[k0];
+            const auto& sb = loft_tmp.tube_loft_stations[k1];
+            double du = double(sb.u) - double(sa.u);
+            if (k1 == 0u) du = std::max(1.0 - (double(sa.u) - double(sb.u)), 1e-4);
+            const double ds_pair = std::max(du * total_len, 0.25);
+            const float r_ref = std::max(0.25f, max_world_r);
+            const float ring_r = r_ref * std::max(st_max_ext[k0], st_max_ext[k1]);
+            float max_diff = std::abs(st_max_ext[k1] - st_max_ext[k0]) * r_ref;
+            for (int ti = 0; ti < 16; ++ti) {
+                const float th = (6.28318530718f * float(ti)) / 16.0f;
+                const float qx = ring_r * std::cos(th), qy = ring_r * std::sin(th);
+                const float d0 = eval_station_host_ring(k0, qx, qy, r_ref);
+                const float d1 = eval_station_host_ring(k1, qx, qy, r_ref);
+                max_diff = std::max(max_diff, std::abs(d1 - d0));
+            }
+            const double dr_spine = (total_len > 1e-4) ? std::abs(double(max_world_r) * 0.25) : 0.0;
+            max_axial_slope = std::max(max_axial_slope, (1.25 * double(max_diff) + dr_spine) / ds_pair);
+        }
+        const float loft_lip = static_cast<float>(std::clamp(std::sqrt(1.0 + max_axial_slope * max_axial_slope), 1.0, 8.0));
+
+        style_segs.reserve(4u + loft_cnt * 2u + total_seg_f4);
+        style_segs.push_back({static_cast<float>(flags23), sec_aspect, sec_round, sec_wall_mm});
+        style_segs.push_back({0.0f, 0.0f, 0.0f, static_cast<float>(total_len)});
+        style_segs.push_back({static_cast<float>(loft_cnt), loft_lip, 0.0f, static_cast<float>(total_seg_f4)});
+        style_segs.push_back({0.0f, 0.0f, 0.0f, 0.0f});
+
+        uint32_t cur_seg_rel = 4u + loft_cnt * 2u;
+        for (uint32_t k = 0u; k < loft_cnt; ++k) {
+            const auto& st = loft_tmp.tube_loft_stations[k];
+            const uint32_t seg_cnt = static_cast<uint32_t>(station_contours[k].segments.size());
+            style_segs.push_back({st.u, st.scale_x, st.scale_y, st.roll_rad});
+            style_segs.push_back({static_cast<float>(cur_seg_rel), static_cast<float>(seg_cnt), st.round_v, st_max_ext[k]});
+            cur_seg_rel += seg_cnt;
+        }
+        for (uint32_t k = 0u; k < loft_cnt; ++k) {
+            const auto& segs = station_contours[k].segments;
+            style_segs.insert(style_segs.end(), segs.begin(), segs.end());
+        }
+    } else {
+        const float p_coil_or_twist = (struct_mode_u == 1u)
+            ? (std::max(0.2f, eff_node.tube_coil_pitch_mm) * mean_obj_s)
+            : (eff_node.tube_bundle_twist_mm * mean_obj_s);
+        const float p_wire_or_gap = (struct_mode_u == 1u)
+            ? (std::max(0.05f, eff_node.tube_coil_wire_r_mm) * mean_obj_s)
+            : (std::max(0.0f, eff_node.tube_bundle_gap_mm) * mean_obj_s);
+        const uint32_t xsec_cnt = static_cast<uint32_t>(custom_xsec.segments.size());
+        const uint32_t prof_cnt = static_cast<uint32_t>(prof_segs.size());
+
+        style_segs.reserve((has_st3 ? 4u : 3u) + xsec_cnt + prof_cnt);
+        style_segs.push_back({static_cast<float>(flags23), sec_aspect, sec_round, sec_wall_mm});
+        style_segs.push_back({rib_P, rib_A, rib_duty, static_cast<float>(total_len)});
+        style_segs.push_back({p_coil_or_twist, p_wire_or_gap, eff_node.tube_corrugation.phase_rad,
+                              static_cast<float>(xsec_cnt + 4096u * prof_cnt)});
+        if (has_st3) {
+            style_segs.push_back({eff_node.tube_bundle_sub_twist_mm * mean_obj_s,
+                                  std::max(0.0f, eff_node.tube_bundle_sub_gap_mm) * mean_obj_s, 0.0f, 0.0f});
+        }
+        style_segs.insert(style_segs.end(), custom_xsec.segments.begin(), custom_xsec.segments.end());
+        style_segs.insert(style_segs.end(), prof_segs.begin(), prof_segs.end());
     }
-    style_segs.insert(style_segs.end(), custom_xsec.segments.begin(), custom_xsec.segments.end());
-    style_segs.insert(style_segs.end(), prof_segs.begin(), prof_segs.end());
     const uint32_t style_start = append_contour_slice_dedup(out, style_segs, contour_dedup);
     const uint32_t style_f4_cnt = static_cast<uint32_t>(style_segs.size());
 
     // 4) Emit overlapping chunks (<= 16 spans each)
-    float xsec_norm_pad = 1.05f;
-    if (sec_kind_u == 4u && custom_xsec.valid) {
+    if (struct_mode_u == 3u) {
+        xsec_norm_pad = std::max(1.05f, loft_max_ext * 1.12f);
+    } else if (sec_kind_u == 4u && custom_xsec.valid) {
         xsec_norm_pad = std::max(1.0f, 0.55f * std::hypot(custom_xsec.bbox_w, custom_xsec.bbox_h));
     } else if (sec_kind_u == 3u) {
         xsec_norm_pad = 1.15f;
     }
+    const float p_coil_wire_pad = (struct_mode_u == 1u)
+        ? (std::max(0.05f, eff_node.tube_coil_wire_r_mm) * mean_obj_s)
+        : (std::max(0.0f, eff_node.tube_bundle_gap_mm) * mean_obj_s);
     const float radial_extra =
-        (struct_mode_u == 1u) ? (p_wire_or_gap * xsec_norm_pad * std::max(1.0f, sec_aspect) + 0.5f)
-      : (struct_mode_u == 2u) ? (0.35f * max_world_r + p_wire_or_gap + 0.5f)
+        (struct_mode_u == 1u) ? (p_coil_wire_pad * xsec_norm_pad * std::max(1.0f, sec_aspect) + 0.5f)
+      : (struct_mode_u == 2u) ? (0.35f * max_world_r + p_coil_wire_pad + 0.5f)
+      : (struct_mode_u == 3u) ? ((sec_wall_mm > 1e-4f ? 0.5f * sec_wall_mm : 0.0f) + 0.5f)
                               : (has_rib ? (rib_A + 0.3f) : 0.2f);
-    const double radial_scale = double(std::max(1.0f, sec_aspect) * xsec_norm_pad);
+    const double radial_scale = (struct_mode_u == 3u)
+        ? double(xsec_norm_pad)
+        : double(std::max(1.0f, sec_aspect) * xsec_norm_pad);
 
     constexpr size_t kChunkMax = 16u;
     constexpr size_t kChunkStep = 14u;
@@ -2777,6 +2879,9 @@ void emit_op_recursive(const SceneDocument& doc,
     }
 
     if (node.type == "group") {
+        if (node.children.empty()) {
+            return;
+        }
         // Recursive traversal of children belonging to nested MagicaCSG group.
         // Coordinates of child ops in .mcsg are already expressed in the csg[] group frame.
         const bool wants_wrap = has_enclosing_group &&
@@ -2957,9 +3062,21 @@ CompiledStudioScene compile_document(const SceneDocument& doc, const CompileOpti
         cid_to_group[g.cid] = &g;
     }
 
+    const ObjectHierarchyTable hierarchy = resolve_object_hierarchy(doc);
+
     uint32_t next_edit_id = 1u;
-    for (const auto& obj : doc.objects) {
-        if (!obj.visible) continue;
+    for (size_t oi = 0; oi < doc.objects.size(); ++oi) {
+        const auto& obj = doc.objects[oi];
+        const ResolvedObjectInfo& rinfo = hierarchy[oi];
+        if (rinfo.had_nonuniform_parent_warning) {
+            out.diagnostics.push_back({DiagnosticKind::NonUniformParentScale, obj.id, 0u,
+                                       "Folder hierarchy normalized non-uniform scale to prevent shear"});
+        }
+        if (obj.is_folder()) {
+            ++out.stats.compiled_folders;
+            continue;
+        }
+        if (!rinfo.eff_visible) continue;
         if (out.world_edits.size() >= opts.max_compiled_edits ||
             out.stats.emitted_groups >= opts.max_compiled_groups) {
             ++out.stats.array_warnings;
@@ -2990,9 +3107,14 @@ CompiledStudioScene compile_document(const SceneDocument& doc, const CompileOpti
                     : DiagnosticKind::ArrayLimitClamped;
                 out.diagnostics.push_back({dk, obj.id, 0u, obj_arr_diag});
             }
+            if (rinfo.parent_id != 0u) {
+                for (auto& xf : obj_xforms) {
+                    xf = compose_transform_trs(rinfo.parent_world_trs, xf);
+                }
+            }
         }
         if (obj_xforms.empty()) {
-            obj_xforms.push_back(obj.transform);
+            obj_xforms.push_back(rinfo.world_trs);
         }
 
         const bool wrap_obj_arr =
@@ -3028,12 +3150,11 @@ CompiledStudioScene compile_document(const SceneDocument& doc, const CompileOpti
             }
 
             ObjectNode inst_obj = obj;
+            inst_obj.parent_id = 0u;
             inst_obj.has_array = false;
             inst_obj.array = {};
-            if (obj_xforms.size() > 1u || obj.has_array) {
-                inst_obj.transform = obj_xforms[ai];
-                inst_obj.has_t = inst_obj.has_r = inst_obj.has_s = true;
-            }
+            inst_obj.transform = obj_xforms[ai];
+            inst_obj.has_t = inst_obj.has_r = inst_obj.has_s = true;
 
             ++out.stats.compiled_objects;
             const bool wrap_obj = ((opts.wrap_each_object || (geom_ops > 1u)) && (geom_ops > 0u) || wrap_obj_arr) &&

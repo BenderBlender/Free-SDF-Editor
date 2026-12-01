@@ -131,6 +131,107 @@ inline float sdf_tube_2d_section(float qx, float qy, float r_loc,
     return d_sec;
 }
 
+inline float sdf_tube_loft_eval_station(float qx, float qy, float r_loc,
+                                        float sx, float sy, float roll_rad,
+                                        unsigned int seg_abs_start, unsigned int seg_cnt) {
+    float cs = cos(roll_rad), sn = sin(roll_rad);
+    float qx_r = qx * cs + qy * sn;
+    float qy_r = -qx * sn + qy * cs;
+    float rx = max(r_loc * max(sx, 0.05f), 1e-4f);
+    float ry = max(r_loc * max(sy, 0.05f), 1e-4f);
+    float rmin = min(rx, ry);
+    unsigned int safe_cnt = min(seg_cnt, 32u);
+    if (safe_cnt == 0u) {
+        return float(length(float2(qx_r * (rmin / rx), qy_r * (rmin / ry)))) - rmin;
+    }
+    return rmin * sdf_contour2d_seg_eval(qx_r / rx, qy_r / ry, seg_abs_start, safe_cnt);
+}
+
+inline float sdf_tube_loft_section(float qx, float qy, float r_loc,
+                                   float u_spine, unsigned int style_start,
+                                   unsigned int loft_count, float lip_L,
+                                   bool is_closed, float wall_mm) {
+    unsigned int cnt = min(loft_count, 16u);
+    if (cnt == 0u) {
+        return float(length(float2(qx, qy))) - max(r_loc, 1e-4f);
+    }
+    unsigned int hdr_start = style_start + 4u;
+    float4 h_first = SDF_CONTOUR_LOAD(hdr_start + 0u);
+    float4 h_last = SDF_CONTOUR_LOAD(hdr_start + (cnt - 1u) * 2u);
+    float u_first = float(h_first.x);
+    float u_last = float(h_last.x);
+
+    unsigned int k0 = 0u;
+    unsigned int k1 = 0u;
+    float w = 0.0f;
+
+    if (cnt == 1u) {
+        k0 = 0u; k1 = 0u; w = 0.0f;
+    } else if (u_spine <= u_first) {
+        if (is_closed) {
+            k0 = cnt - 1u; k1 = 0u;
+            float wrap_u = max(1.0f - (u_last - u_first), 1e-4f);
+            w = clamp((u_spine + 1.0f - u_last) / wrap_u, 0.0f, 1.0f);
+        } else {
+            k0 = 0u; k1 = 0u; w = 0.0f;
+        }
+    } else if (u_spine >= u_last) {
+        if (is_closed) {
+            k0 = cnt - 1u; k1 = 0u;
+            float wrap_u = max(1.0f - (u_last - u_first), 1e-4f);
+            w = clamp((u_spine - u_last) / wrap_u, 0.0f, 1.0f);
+        } else {
+            k0 = cnt - 1u; k1 = k0; w = 0.0f;
+        }
+    } else {
+        k0 = cnt - 2u; k1 = cnt - 1u; w = 1.0f;
+#ifndef __cplusplus
+        [loop]
+#endif
+        for (unsigned int k = 0u; k + 1u < cnt; ++k) {
+            float4 ha = SDF_CONTOUR_LOAD(hdr_start + k * 2u);
+            float4 hb = SDF_CONTOUR_LOAD(hdr_start + (k + 1u) * 2u);
+            if (u_spine <= float(hb.x)) {
+                k0 = k;
+                k1 = k + 1u;
+                w = clamp((u_spine - float(ha.x)) / max(float(hb.x) - float(ha.x), 1e-5f), 0.0f, 1.0f);
+                break;
+            }
+        }
+    }
+
+    float4 ha0 = SDF_CONTOUR_LOAD(hdr_start + k0 * 2u + 0u);
+    float4 ha1 = SDF_CONTOUR_LOAD(hdr_start + k0 * 2u + 1u);
+    unsigned int seg_start0 = style_start + (unsigned int)(floor(max(float(ha1.x), 0.0f) + 0.5f));
+    unsigned int seg_cnt0 = (unsigned int)(floor(max(float(ha1.y), 0.0f) + 0.5f));
+
+    float d_raw = 0.0f;
+    float eff_smin = min(max(float(ha0.y), 0.05f), max(float(ha0.z), 0.05f));
+    if (k0 == k1 || w <= 1.0e-5f) {
+        d_raw = sdf_tube_loft_eval_station(qx, qy, r_loc, float(ha0.y), float(ha0.z), float(ha0.w), seg_start0, seg_cnt0);
+    } else {
+        float4 hb0 = SDF_CONTOUR_LOAD(hdr_start + k1 * 2u + 0u);
+        float4 hb1 = SDF_CONTOUR_LOAD(hdr_start + k1 * 2u + 1u);
+        unsigned int seg_start1 = style_start + (unsigned int)(floor(max(float(hb1.x), 0.0f) + 0.5f));
+        unsigned int seg_cnt1 = (unsigned int)(floor(max(float(hb1.y), 0.0f) + 0.5f));
+        float sb_min = min(max(float(hb0.y), 0.05f), max(float(hb0.z), 0.05f));
+        eff_smin = eff_smin + (sb_min - eff_smin) * w;
+        if (w >= 1.0f - 1.0e-5f) {
+            d_raw = sdf_tube_loft_eval_station(qx, qy, r_loc, float(hb0.y), float(hb0.z), float(hb0.w), seg_start1, seg_cnt1);
+        } else {
+            float d0 = sdf_tube_loft_eval_station(qx, qy, r_loc, float(ha0.y), float(ha0.z), float(ha0.w), seg_start0, seg_cnt0);
+            float d1 = sdf_tube_loft_eval_station(qx, qy, r_loc, float(hb0.y), float(hb0.z), float(hb0.w), seg_start1, seg_cnt1);
+            d_raw = d0 + (d1 - d0) * w;
+        }
+    }
+
+    if (wall_mm > 1.0e-4f) {
+        float hw = 0.5f * min(wall_mm, 0.92f * max(r_loc * eff_smin, 0.05f));
+        d_raw = sdf_tc_abs(d_raw + hw) - hw;
+    }
+    return d_raw / max(1.0f, lip_L);
+}
+
 // Monolithic G1-continuous 3D TubeCurve (LineSpan + ArcSpan chunks in gContours) with seamless cross-section,
 // periodic segment profile, analytical CoilSpring (3-turn + 2 Newton), and folded WireBundle.
 struct SdfTcSpanSample {
@@ -481,14 +582,22 @@ inline float sdf_eval_tube_curve(float3 p, const float v[8]) {
         eval_r = r_w;
     }
 
-    float d_sec = sdf_tube_2d_section(eval_qx, eval_qy, eval_r,
-                                      sec_kind, sec_sides, aspect, sec_round, wall_mm,
-                                      xsec_start, xsec_count);
+    float d_sec = 0.0f;
+    if (struct_mode == 3u) {
+        unsigned int loft_cnt = (unsigned int)(floor(max(s2_param0, 0.0f) + 0.5f));
+        float loft_lip = max(1.0f, s2_param1);
+        float u_loft = clamp(best_s / total_len, 0.0f, 1.0f);
+        d_sec = sdf_tube_loft_section(eval_qx, eval_qy, eval_r, u_loft, style_start, loft_cnt, loft_lip, is_closed, wall_mm);
+    } else {
+        d_sec = sdf_tube_2d_section(eval_qx, eval_qy, eval_r,
+                                    sec_kind, sec_sides, aspect, sec_round, wall_mm,
+                                    xsec_start, xsec_count);
+    }
 
     float d_wall = d_sec;
     bool best_cap_s = (best_i == 0u && best_dax_s < -1e-6f);
     bool best_cap_e = (best_i + 1u == span_count && best_dax_s > 1e-6f);
-    if (struct_mode == 0u && !best_cap_s && !best_cap_e && sdf_tc_abs(best_dax_s) > 1e-6f && rib_style == 0u) {
+    if ((struct_mode == 0u || struct_mode == 3u) && !best_cap_s && !best_cap_e && sdf_tc_abs(best_dax_s) > 1e-6f && rib_style == 0u) {
         float r_jb = max(best_rloc, 0.1f);
         d_wall = float(length(float2(max(d_wall + r_jb, 0.0f), sdf_tc_abs(best_dax_s)))) - r_jb;
     }
@@ -548,7 +657,7 @@ inline float sdf_eval_tube_curve(float3 p, const float v[8]) {
     }
     if ((past_start && has_cap_s) || (past_end && has_cap_e)) {
         bool flat_c = past_start ? cap_s_flat : cap_e_flat;
-        if (flat_c || wall_mm > 1e-4f || sec_kind == 4u) {
+        if (flat_c || wall_mm > 1e-4f || sec_kind == 4u || struct_mode == 3u) {
             float r_cap = (wall_mm > 1e-4f) ? min(0.5f * wall_mm, 0.4f * eval_r) : 0.0f;
             if (!flat_c && r_cap > 1e-4f) {
                 return float(length(float2(d_ax_abs, max(d_wall + r_cap, 0.0f)))) - r_cap;

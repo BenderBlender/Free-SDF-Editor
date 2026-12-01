@@ -44,6 +44,11 @@ ContourBuildResult build_custom_loops_contour(
     double target_hy = 1.0,
     bool center_and_fit = false);
 
+// Builds a bounded (<= 32 segments) closed 2D loop in normalized [-1, +1] station space for TubeCurve Loft stations.
+ContourBuildResult build_loft_station_contour(
+    const std::vector<std::array<float, 3>>& outer_verts,
+    float station_round_v = 0.0f);
+
 // Builds pre-wrapped periodic open top profile segments (t in [-0.55, 1.55], y in [-1, 1])
 // for TubeCurve `CustomProfile` corrugation/segmentation with optional corner filleting (`v_r`).
 std::vector<sdf_engine::ContourSegGPU> build_periodic_segment_profile(

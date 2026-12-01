@@ -1,7 +1,13 @@
-# Free-SDF-Editor (SDF-Studio) — **Beta 1** (`0.1.0-beta.1`)
+# Free-SDF-Editor (SDF-Studio) — **Beta 1.1** (`0.1.1-beta.1`)
 
-> **Статус релиза:** Эта ветка и тег `v0.1.0-beta.1` фиксируют **первую публичную бета-версию (`Beta 1`)** десктопного нативного SDF-редактора и CAD/скульпт-студии для концепт-художников под Windows (C++20 + Direct3D 12).  
-> Дальнейшее развитие продолжается в следующем этапе **Beta 2**.
+> **Статус релиза:** Текущий `main` и тег `v0.1.1-beta.1` фиксируют **обновление `Beta 1.1` (`0.1.1-beta.1`)** поверх первой бета-версии `Beta 1` (`v0.1.0-beta.1`).  
+> Для параллельного эксперимента по новой системе **навигации и скульптинга** подготовлен подробный handoff-документ: [docs/handoffs/EXPERIMENTAL_NAV_SCULPT_HANDOFF.md](docs/handoffs/EXPERIMENTAL_NAV_SCULPT_HANDOFF.md).
+
+### Что добавлено в `Beta 1.1` (относительно `Beta 1`)
+- Разделены вкладки `Model` и `Rig` (`F3`, `LeftPanelTab::Rig`), добавлены папки с пивотом в `OBJECTS` и `Pass-through` / `CSG Scope` группы в `CSG STACK`, мульти-выделение `Shift`/`Ctrl`, переключатель пивота `Ctr`/`Act` и поддержка `create_folder` / `reparent_object` / `ungroup_folder` в MCP (`studio_apply_ops`).
+- Реализован 2-уровневый UX MagicaCSG (`Whole Op -> Point`) и 1-кликовый drag для `TubeCurve` / `PipePath` / `bpoly`, направленное `Ctrl+Click` продление кривых и сплайн-углы `bpoly` (`v_smooth` / `v_handles`).
+- Реализованы 3D **Loft-поверхности с редактируемыми сечениями** (`TubeStructMode::Loft`, до `16` станций × `<= 32` сегментов, режим `[Whole | Spine | Sections]`, штампы `Circle / Square / Hex / Airfoil`, `PathRender + OIDN` и round-trip `.sdfdoc` / `.mcsg`).
+- Полный список изменений и проверок: [docs/releases/BETA1_1.md](docs/releases/BETA1_1.md) и [CHANGELOG.md](CHANGELOG.md).
 
 <p align="center">
   <img src="docs/media/beta1_studio_kx7900_ui.jpg" alt="SDF-Studio Beta 1 Viewport & UI (KX-7900)" width="49%" />
@@ -71,6 +77,6 @@ ctest --test-dir build -C Release --output-on-failure
 1. Скопируйте [.mcp.json.example](.mcp.json.example) в `.mcp.json` и при необходимости скорректируйте путь к `--cli` (`build/bin/Release/sdf_studio_cli.exe`).
 2. Инструкции для программного агента описаны в [.agents/skills/sdf-studio-direct/SKILL.md](.agents/skills/sdf-studio-direct/SKILL.md), для агента через меню — в [.agents/skills/sdf-studio-ui/SKILL.md](.agents/skills/sdf-studio-ui/SKILL.md).
 
-## Известные заметки версии **Beta 1** (`0.1.0-beta.1`)
-- На прогоне полной серии CTest перед фиксацией Beta 1 прошло `242/243` тестов (`#234 pen_strokes_g4_tests` остановился по `BENCH_LIMIT SLOW_BATCH` в длинной GPU-серии и прошёл `1/1` в изолированном запуске).
-- См. также [docs/releases/BETA1.md](docs/releases/BETA1.md) и [CHANGELOG.md](CHANGELOG.md).
+## Известные заметки версии **Beta 1.1** (`0.1.1-beta.1`)
+- На полном прогоне `ctest --test-dir build -C Release --output-on-failure` перед фиксацией `Beta 1.1` прошли все **`243/243`** тестов (`127.64 sec`, включая `pen_strokes_g4_tests`, `sdf_doc_test`, `sdf_studio_workflow_test`, `sdf_studio_input_test` и `sdf_studio_agent_test`). *(Примечание: при повышенной фоновой нагрузке на GPU Windows WDDM диагностический `10k g1_verify` в `pen_strokes_g4_tests` работает близко к лимиту `50 ms` `bench_guard`.)*
+- См. также [docs/releases/BETA1_1.md](docs/releases/BETA1_1.md), [docs/releases/BETA1.md](docs/releases/BETA1.md), [CHANGELOG.md](CHANGELOG.md) и [docs/handoffs/EXPERIMENTAL_NAV_SCULPT_HANDOFF.md](docs/handoffs/EXPERIMENTAL_NAV_SCULPT_HANDOFF.md).

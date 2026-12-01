@@ -1,11 +1,14 @@
 #include "doc/document_compiler.h"
+#include "doc/contour_builder.h"
 #include "doc/mcsg_codec.h"
 #include "doc/scene_document.h"
 #include "doc/studio_clipboard.h"
 #include "bench_guard.h"
 #include "engine.h"
+#include "sdf_bounds.h"
 #include "sdf_cpu_api.h"
 
+#include <catch2/catch_approx.hpp>
 #include <catch2/catch_test_macros.hpp>
 
 #include <array>
@@ -53,13 +56,12 @@ TEST_CASE("P5.1 McsgCodec round-trips all 6 MagicaCSG fixtures preserving extra 
         size_t objects;
         bool expect_palette;
     };
-    const std::array<FixtureExpectation, 6> fixtures{{
+    const std::array<FixtureExpectation, 5> fixtures{{
         {"csg/car.mcsg", 11u, 15u, false},
         {"csg/primitive-type.mcsg", 1u, 1u, true},
         {"csg/robot.mcsg", 1u, 1u, false},
         {"csg/tachikoma.mcsg", 1u, 1u, true},
         {"csg/tire.mcsg", 2u, 2u, false},
-        {"cache/backup.mcsg", 1u, 1u, false},
     }};
 
     for (const auto& fx : fixtures) {
@@ -106,12 +108,36 @@ TEST_CASE("P5.1 McsgCodec round-trips all 6 MagicaCSG fixtures preserving extra 
         REQUIRE(compiled.world_edits.size() == compiled.gpu_to_edit_id.size());
     }
 
-    // Specific verification of cache/backup.mcsg group(sub_n=3) hierarchy
-    const auto backup = sdf_studio::doc::load_document_file(fixture_path("cache/backup.mcsg"));
-    REQUIRE(backup.ok);
-    REQUIRE(backup.doc.groups[0].ops.size() == 1u);
-    REQUIRE(backup.doc.groups[0].ops[0].type == "group");
-    REQUIRE(backup.doc.groups[0].ops[0].children.size() == 3u);
+    // Specific verification of MagicaCSG group(sub_n=3) hierarchy & .mcsg round-trip
+    {
+        const char* kGroupSub3Mcsg = R"({
+  "meta": { "version": "730" },
+  "render": {},
+  "mtl": [ {}, {} ],
+  "asset": [],
+  "csg": [
+    [
+      { "type": "group", "sub_n": "3", "t": "0 0 0", "s": "1 1 1" },
+      { "type": "cube", "t": "0 0 0", "s": "10 10 10" },
+      { "type": "sphere", "mode": "sub", "t": "4 0 0", "s": "5 5 5" },
+      { "type": "cylinder", "t": "0 6 0", "s": "4 4 8" }
+    ]
+  ],
+  "object": [
+    { "type": "csg", "res": "56", "cid": "0", "mid": "0", "mid2": "1", "t": "0 0 20" }
+  ]
+})";
+        const auto backup = sdf_studio::doc::parse_mcsg_or_sdfdoc(kGroupSub3Mcsg);
+        REQUIRE(backup.ok);
+        REQUIRE(backup.doc.groups[0].ops.size() == 1u);
+        REQUIRE(backup.doc.groups[0].ops[0].type == "group");
+        REQUIRE(backup.doc.groups[0].ops[0].children.size() == 3u);
+        const auto rt = sdf_studio::doc::parse_mcsg_or_sdfdoc(sdf_studio::doc::serialize_mcsg(backup.doc));
+        REQUIRE(rt.ok);
+        REQUIRE(rt.doc.groups[0].ops.size() == 1u);
+        REQUIRE(rt.doc.groups[0].ops[0].type == "group");
+        REQUIRE(rt.doc.groups[0].ops[0].children.size() == 3u);
+    }
 
     // Specific verification of car.mcsg pivots, shared cid=1 instances, and reflected det < 0 matrices
     const auto car = sdf_studio::doc::load_document_file(fixture_path("csg/car.mcsg"));
@@ -827,7 +853,10 @@ TEST_CASE("P-032 StudioClipboard deep clone, cross-object world remap, Cut 0mm o
     clip.set_use_os_clipboard(false);
 
     // Malformed / non-JSON clipboard text safely rejected without mutating doc
-    SelectionState sel{doc.objects[0].id, doc.groups[0].ops[0].id, false};
+    SelectionState sel{};
+    sel.object_id = doc.objects[0].id;
+    sel.op_id = doc.groups[0].ops[0].id;
+    sel.shape_mode = false;
     std::string err_status;
     REQUIRE_FALSE(clip.paste_from_text("random user text not json", doc, sel, false, false, &err_status));
     REQUIRE_FALSE(clip.paste_from_text("SDFSTUDIO_CLIP_V1|OBJECTS\n{broken", doc, sel, false, false, &err_status));
@@ -880,7 +909,10 @@ TEST_CASE("P-032 StudioClipboard deep clone, cross-object world remap, Cut 0mm o
 
     // Copy with is_cut=true so 1st paste into objB has 0mm offset and matches world pos!
     REQUIRE(clip.copy_op(doc, objA.id, test_op.id, true));
-    sel = {objB.id, 0u, true};
+    sel = SelectionState{};
+    sel.object_id = objB.id;
+    sel.op_id = 0u;
+    sel.shape_mode = true;
     REQUIRE(clip.paste_into(doc, sel, false, false, &err_status));
     const auto comp = compile_document(doc);
     REQUIRE(validate_scene_document(doc, &verr));
@@ -1929,3 +1961,474 @@ TEST_CASE("P-036 Gear primitive + hub/keyway, SteelWireRope 7x7, Hollow Plumbing
         REQUIRE(eval_comp(sc, {4.0f, -1.5f, 0.0f}) < eval_comp(sc, {4.0f, 2.0f, 0.0f}));
     }
 }
+
+TEST_CASE("P-043 Object Folders, CSG Stack Folders, UniformOnly Composition & Subtree Clipboard", "[studio_doc][p043]") {
+    using namespace sdf_studio::doc;
+
+    auto eval_comp = [](const CompiledStudioScene& comp, std::array<float, 3> p) -> float {
+        sdf::ScopedContourTable cs(comp.contours);
+        const sdf::Vec3 pv{p[0], p[1], p[2]};
+        std::array<float, 16> st{};
+        st[0] = 3.4e38f;
+        int d = 0;
+        for (const auto& ins : comp.instructions) {
+            if (ins.kind == sdf::BrickInstructionKind::Begin) {
+                ++d;
+                st[d] = 3.4e38f;
+            } else if (ins.kind == sdf::BrickInstructionKind::End) {
+                const float g = st[d--];
+                st[d] = sdf::apply_operation(ins.op, ins.blend, st[d], g, ins.k);
+            } else if (ins.kind == sdf::BrickInstructionKind::Edit) {
+                const auto& e = comp.world_edits[ins.edit_index];
+                const float dv = sdf::eval_primitive_world_edit(e.type, pv, e.transform, e.params, e._pad[2]);
+                st[d] = sdf::apply_operation(e.op, e.blend, st[d], dv, e.blend_radius_k);
+            }
+        }
+        return st[0];
+    };
+
+    // 1. Object folders: UniformOnly composition, pivot shift preserving children, .sdfdoc roundtrip vs flattened .mcsg
+    {
+        SceneDocument d = make_blank_studio_document();
+        d.z_up_coords = false;
+        d.objects.clear();
+        d.groups.clear();
+
+        const uint32_t obj_a = add_object_with_primitive(d, "LeftPart", "cube");
+        const uint32_t obj_b = add_object_with_primitive(d, "RightPart", "sphere");
+        find_object(d, obj_a)->transform.t = {10.0f, 0.0f, 0.0f};
+        find_object(d, obj_a)->has_t = true;
+        find_object(d, obj_b)->transform.t = {30.0f, 0.0f, 0.0f};
+        find_object(d, obj_b)->has_t = true;
+
+        const uint32_t fid = group_objects_into_folder(d, {obj_a, obj_b}, "MechArm", true);
+        REQUIRE(fid != 0u);
+        auto* fobj = find_object(d, fid);
+        REQUIRE(fobj != nullptr);
+        REQUIRE(fobj->is_folder());
+        REQUIRE(fobj->cid == 0u);
+        REQUIRE(fobj->scale_policy == KitbashScalePolicy::UniformOnly);
+        REQUIRE(fobj->transform.t[0] == Catch::Approx(20.0f).margin(1e-3f));
+
+        // Verify children stayed at exact world X=10 & X=30 after reparenting (local -10 & +10)
+        REQUIRE(find_object(d, obj_a)->parent_id == fid);
+        REQUIRE(find_object(d, obj_b)->parent_id == fid);
+        REQUIRE(effective_object_world_transform(d, obj_a).t[0] == Catch::Approx(10.0f).margin(1e-3f));
+        REQUIRE(effective_object_world_transform(d, obj_b).t[0] == Catch::Approx(30.0f).margin(1e-3f));
+
+        // Reject ancestor cycle
+        REQUIRE_FALSE(reparent_object(d, fid, obj_a, true));
+
+        // Move folder pivot without moving children in world
+        TransformTrs next_piv = fobj->transform;
+        next_piv.t = {25.0f, 5.0f, 0.0f};
+        REQUIRE(move_folder_pivot_preserving_children(d, fid, next_piv));
+        REQUIRE(effective_object_world_transform(d, obj_a).t[0] == Catch::Approx(10.0f).margin(1e-3f));
+        REQUIRE(effective_object_world_transform(d, obj_b).t[0] == Catch::Approx(30.0f).margin(1e-3f));
+
+        // Non-uniform scale on folder triggers UniformOnly clamp & NonUniformParentScale diagnostic without shear
+        fobj->transform.s = {2.0f, 4.0f, 1.0f};
+        fobj->has_s = true;
+        const auto sc = compile_document(d);
+        REQUIRE(sc.stats.compiled_folders == 1u);
+        REQUIRE(sc.stats.compiled_objects == 2u);
+        bool has_nu_diag = false;
+        for (const auto& dg : sc.diagnostics) {
+            if (dg.kind == DiagnosticKind::NonUniformParentScale) has_nu_diag = true;
+        }
+        REQUIRE(has_nu_diag);
+
+        // Reset clean uniform scale x2, verify .sdfdoc roundtrip AND flattened .mcsg parity
+        fobj->transform.s = {2.0f, 2.0f, 2.0f};
+        fobj->has_s = true;
+        const auto comp_orig = compile_document(d);
+
+        std::string err;
+        REQUIRE(validate_scene_document(d, &err));
+        const auto p_sdf = parse_mcsg_or_sdfdoc(serialize_sdfdoc(d));
+        REQUIRE(p_sdf.ok);
+        REQUIRE(p_sdf.doc.objects.size() == 3u);
+        REQUIRE(find_object(p_sdf.doc, obj_a)->parent_id == fid);
+        const auto comp_sdf = compile_document(p_sdf.doc);
+
+        const std::string mcsg_str = serialize_mcsg(d);
+        const auto p_mcsg = parse_mcsg_or_sdfdoc(mcsg_str);
+        REQUIRE(p_mcsg.ok);
+        // Folders omitted in .mcsg, children flattened to world_trs
+        REQUIRE(p_mcsg.doc.objects.size() == 2u);
+        const auto comp_mcsg = compile_document(p_mcsg.doc);
+
+        const std::array<float, 3> probe_pt{10.0f, 0.0f, 0.0f};
+        REQUIRE(eval_comp(comp_sdf, probe_pt) == Catch::Approx(eval_comp(comp_orig, probe_pt)).margin(1e-3f));
+        REQUIRE(eval_comp(comp_mcsg, probe_pt) == Catch::Approx(eval_comp(comp_orig, probe_pt)).margin(1e-3f));
+
+        // Subtree Clipboard Copy/Paste preserves folder hierarchy cleanly
+        StudioClipboard clip;
+        clip.set_use_os_clipboard(false);
+        REQUIRE(clip.copy_objects(d, {fid, obj_a}, false));
+        SelectionState clip_sel{};
+        REQUIRE(clip.paste_into(d, clip_sel, false, false));
+        REQUIRE(d.objects.size() == 6u);
+        REQUIRE(count_non_folder_objects(d) == 4u);
+        const auto pasted_roots = filter_object_selection_roots(d, clip_sel.selected_object_ids);
+        REQUIRE(pasted_roots.size() == 1u);
+        REQUIRE(find_object(d, pasted_roots[0])->is_folder());
+    }
+
+    // 2. CSG STACK Pass-through Folders (0 depth cost) vs CSG Scope (depth-8 guard + Wrap Sub normalization)
+    {
+        SceneDocument d = make_blank_studio_document();
+        d.z_up_coords = false;
+        d.objects.clear();
+        d.groups.clear();
+
+        const uint32_t oid = add_object_with_primitive(d, "StackTest", "cube");
+        auto* grp = find_group_by_cid(d, find_object(d, oid)->cid);
+        REQUIRE(grp != nullptr);
+        const uint32_t base_op = grp->ops[0].id;
+        const uint32_t cut_op = add_op_to_group(d, *grp, "cube", "sub");
+        find_op_recursive(grp->ops, cut_op)->transform.t = {4.0f, 0.0f, 0.0f};
+
+        // Pass-through folders nested 10 levels deep keep max_depth <= 1 (no depth exhaustion)
+        uint32_t deep_parent = add_csg_folder_to_group(d, *grp, 0u, "Deep0");
+        for (int k = 1; k <= 9; ++k) {
+            deep_parent = add_csg_folder_to_group(d, *grp, deep_parent, "Deep" + std::to_string(k));
+        }
+        REQUIRE(move_op_relative_tree(*grp, cut_op, deep_parent, 0));
+        // Cycle prevention on op tree
+        REQUIRE_FALSE(move_op_relative_tree(*grp, grp->ops[1].id, deep_parent, 0));
+
+        const auto sc_pass = compile_document(d);
+        REQUIRE(sc_pass.stats.depth_limit_warnings == 0u);
+        // Point inside cutout (4,0,0) must still be carved out (eval > 0) despite 10 pass-through folders
+        REQUIRE(eval_comp(sc_pass, {4.0f, 0.0f, 0.0f}) > 0.5f);
+
+        // Wrap Sub normalizes child[0] from "sub" -> "add" and ungroups cleanly
+        uint32_t scope_id = 0u;
+        const uint32_t op2 = add_op_to_group(d, *grp, "sphere", "sub");
+        REQUIRE(wrap_ops_in_csg_group(d, *grp, {op2}, "SubScope", "sub", 0.0f, &scope_id));
+        const auto* sg = find_op_recursive(grp->ops, scope_id);
+        REQUIRE(sg != nullptr);
+        REQUIRE(is_csg_scope_group(*sg));
+        REQUIRE(sg->children.size() == 1u);
+        REQUIRE(sg->children[0].mode.empty());
+        std::vector<uint32_t> lifted;
+        REQUIRE(ungroup_csg_group(*grp, scope_id, &lifted));
+        REQUIRE(lifted == std::vector<uint32_t>{op2});
+        (void)base_op;
+    }
+}
+
+TEST_CASE("P-044a BPoly Spline Corners (v_smooth / v_handles), Mixed Fillets & Round-Trip",
+          "[sdf_studio][doc][p044a]") {
+    using namespace sdf_studio::doc;
+
+    auto eval_comp_with_contours = [](const CompiledStudioScene& sc, const sdf::Vec3& p) {
+        sdf::ScopedContourTable cscope(sc.contours);
+        std::array<float, 16> st{};
+        st[0] = 3.4e38f;
+        int d = 0;
+        for (const auto& ins : sc.instructions) {
+            if (ins.kind == sdf::BrickInstructionKind::Begin) {
+                ++d;
+                st[d] = 3.4e38f;
+            } else if (ins.kind == sdf::BrickInstructionKind::End) {
+                const float g = st[d--];
+                st[d] = sdf::apply_operation(ins.op, ins.blend, st[d], g, ins.k);
+            } else if (ins.kind == sdf::BrickInstructionKind::Edit) {
+                const auto& e = sc.world_edits[ins.edit_index];
+                const float dv = sdf::eval_primitive_world_edit(e.type, p, e.transform, e.params, e._pad[2]);
+                st[d] = sdf::apply_operation(e.op, e.blend, st[d], dv, e.blend_radius_k);
+            }
+        }
+        return st[0];
+    };
+
+    auto parse_floats = [](std::string_view text) {
+        std::vector<double> vals;
+        std::string clean;
+        clean.reserve(text.size());
+        for (char c : text) {
+            clean.push_back((c == ',' || c == '[' || c == ']' || c == ';') ? ' ' : c);
+        }
+        std::istringstream iss(clean);
+        double x = 0.0;
+        while (iss >> x) vals.push_back(x);
+        return vals;
+    };
+
+    // 1. All-smooth triangular BPoly -> smooth spline contour + .sdfdoc/.mcsg round-trip
+    {
+        SceneDocument d = make_blank_studio_document();
+        d.z_up_coords = false;
+        d.objects.clear();
+        d.groups.clear();
+        const uint32_t oid = add_object_with_primitive(d, "SplineTri", "bpoly");
+        auto* op = &find_group_by_cid(d, find_object(d, oid)->cid)->ops[0];
+        op->transform.s = {10.0f, 10.0f, 4.0f};
+        op->extra_fields = {
+            {"v_n", "3", false},
+            {"v", "-10 -10 0 10 -10 0 0 10 0", false},
+            {"v_r", "0 0 0", false},
+            {"v_smooth", "1 1 1", false},
+        };
+
+        const ContourBuildResult cr = build_bpoly_contour(*op, 10.0, 10.0, false);
+        REQUIRE(cr.valid);
+        REQUIRE(cr.segments.size() >= 18u);
+
+        const auto c1 = compile_document(d);
+        REQUIRE(c1.stats.approximated_shapes == 0u);
+        REQUIRE(c1.world_edits.size() == 1u);
+        REQUIRE(c1.world_edits[0].type == sdf_engine::PrimitiveType::Contour2D);
+        REQUIRE(eval_comp_with_contours(c1, {0.0f, 0.0f, 0.0f}) < -1.0f);
+
+        // .sdfdoc & .mcsg round-trip preservation
+        const auto p_sdf = parse_mcsg_or_sdfdoc(serialize_sdfdoc(d));
+        REQUIRE(p_sdf.ok);
+        const auto p_mcsg = parse_mcsg_or_sdfdoc(serialize_mcsg(d));
+        REQUIRE(p_mcsg.ok);
+
+        const auto c_sdf = compile_document(p_sdf.doc);
+        const auto c_mcsg = compile_document(p_mcsg.doc);
+        REQUIRE(c_sdf.contours.size() == c1.contours.size());
+        REQUIRE(c_mcsg.contours.size() == c1.contours.size());
+
+        const std::array<sdf::Vec3, 4> probes = {{
+            {0.0f, 0.0f, 0.0f},
+            {4.0f, -4.0f, 0.0f},
+            {0.0f, 7.0f, 0.0f},
+            {11.0f, 11.0f, 0.0f},
+        }};
+        for (const auto& pt : probes) {
+            const float ref_v = eval_comp_with_contours(c1, pt);
+            REQUIRE(eval_comp_with_contours(c_sdf, pt) == Catch::Approx(ref_v).margin(1e-3f));
+            REQUIRE(eval_comp_with_contours(c_mcsg, pt) == Catch::Approx(ref_v).margin(1e-3f));
+        }
+    }
+
+    // 2. Mixed sharp/fillet + smooth spline + explicit v_handles + proportional scaling
+    {
+        SceneDocument d = make_blank_studio_document();
+        d.z_up_coords = false;
+        d.objects.clear();
+        d.groups.clear();
+        const uint32_t oid = add_object_with_primitive(d, "MixedSpline", "bpoly");
+        auto* op = &find_group_by_cid(d, find_object(d, oid)->cid)->ops[0];
+        op->transform.s = {10.0f, 10.0f, 4.0f};
+        op->extra_fields = {
+            {"v_n", "4", false},
+            {"v", "-10 -10 0 10 -10 0 10 10 0 -10 10 0", false},
+            {"v_r", "0 4.0 0 0", false},
+            {"v_smooth", "1 0 1 0", false},
+            {"v_handles", "-3 -2 3 2  0 0 0 0  3 2 -3 -2  0 0 0 0", false},
+        };
+
+        const ContourBuildResult cr = build_bpoly_contour(*op, 10.0, 10.0, false);
+        REQUIRE(cr.valid);
+        REQUIRE(cr.segments.size() >= 12u);
+
+        const auto cm = compile_document(d);
+        REQUIRE(cm.stats.approximated_shapes == 0u);
+        REQUIRE(cm.world_edits.size() == 1u);
+        REQUIRE(cm.world_edits[0].type == sdf_engine::PrimitiveType::Contour2D);
+        REQUIRE(eval_comp_with_contours(cm, {0.0f, 0.0f, 0.0f}) < -1.0f);
+        // Vertex #1 (10, -10) is sharp/filleted with r=4.0, so extreme corner (9.6, -9.6) is outside
+        REQUIRE(eval_comp_with_contours(cm, {9.6f, -9.6f, 0.0f}) > 0.25f);
+
+        scale_bpoly_extra_fields(*op, 2.0f, 0.5f);
+        std::string v_str, h_str;
+        for (const auto& ef : op->extra_fields) {
+            if (ef.key == "v") v_str = ef.value;
+            if (ef.key == "v_handles") h_str = ef.value;
+        }
+        const auto v_nums = parse_floats(v_str);
+        const auto h_nums = parse_floats(h_str);
+        REQUIRE(v_nums.size() == 12u);
+        REQUIRE(h_nums.size() == 16u);
+        REQUIRE(v_nums[0] == Catch::Approx(-20.0).margin(1e-4));
+        REQUIRE(v_nums[1] == Catch::Approx(-5.0).margin(1e-4));
+        REQUIRE(h_nums[0] == Catch::Approx(-6.0).margin(1e-4));
+        REQUIRE(h_nums[1] == Catch::Approx(-1.0).margin(1e-4));
+        REQUIRE(h_nums[2] == Catch::Approx(6.0).margin(1e-4));
+        REQUIRE(h_nums[3] == Catch::Approx(1.0).margin(1e-4));
+    }
+}
+
+TEST_CASE("P-044b TubeCurve Loft 3D Multi-Section Blend, Bounds, Lipschitz, Interpolation & Round-Trip",
+          "[sdf_studio][doc][p044b]") {
+    using namespace sdf_studio::doc;
+
+    auto eval_comp_with_contours = [](const CompiledStudioScene& sc, const sdf::Vec3& p) {
+        sdf::ScopedContourTable cscope(sc.contours);
+        std::array<float, 16> st{};
+        st[0] = 3.4e38f;
+        int d = 0;
+        for (const auto& ins : sc.instructions) {
+            if (ins.kind == sdf::BrickInstructionKind::Begin) {
+                ++d;
+                st[d] = 3.4e38f;
+            } else if (ins.kind == sdf::BrickInstructionKind::End) {
+                const float g = st[d--];
+                st[d] = sdf::apply_operation(ins.op, ins.blend, st[d], g, ins.k);
+            } else if (ins.kind == sdf::BrickInstructionKind::Edit) {
+                const auto& e = sc.world_edits[ins.edit_index];
+                const float dv = sdf::eval_primitive_world_edit(e.type, p, e.transform, e.params, e._pad[2]);
+                st[d] = sdf::apply_operation(e.op, e.blend, st[d], dv, e.blend_radius_k);
+            }
+        }
+        return st[0];
+    };
+
+    // 1. 3-station open Loft: Circle(u=0, s=0.8) -> Rotated Hex/Wide(u=0.5, sx=1.8, sy=0.7, roll=0.6) -> Square(u=1.0, sx=1.2, sy=1.4)
+    {
+        SceneDocument d = make_blank_studio_document();
+        d.z_up_coords = false;
+        d.objects.clear();
+        d.groups.clear();
+        const uint32_t oid = add_object_with_primitive(d, "LoftWing", "tube");
+        auto* op = &find_group_by_cid(d, find_object(d, oid)->cid)->ops[0];
+        op->curve_is_3d = false;
+        op->curve_mode = CurveInterpMode::Polyline;
+        op->tube_size_mode = TubeSizeMode::Uniform;
+        op->tube_struct_mode = TubeStructMode::Loft;
+        op->tube_cap_start = 1u;
+        op->tube_cap_end = 1u;
+        op->curve_points = {
+            {{-20.0f, 0.0f, 0.0f}, 4.0f, false, {}, {}, false},
+            {{  0.0f, 0.0f, 0.0f}, 4.0f, false, {}, {}, false},
+            {{ 20.0f, 0.0f, 0.0f}, 4.0f, false, {}, {}, false},
+        };
+        TubeLoftStation s0{0.0f, 0.8f, 0.8f, 0.0f, 0.0f, {}};
+        for (int i = 0; i < 8; ++i) {
+            const float a = (6.28318530718f * float(i)) / 8.0f;
+            s0.verts.push_back({std::cos(a), std::sin(a), 0.15f});
+        }
+        TubeLoftStation s1{0.5f, 1.8f, 0.7f, 0.6f, 0.0f, {}};
+        for (int i = 0; i < 6; ++i) {
+            const float a = (6.28318530718f * float(i)) / 6.0f;
+            s1.verts.push_back({std::cos(a), std::sin(a), 0.10f});
+        }
+        TubeLoftStation s2{1.0f, 1.2f, 1.4f, 0.0f, 0.0f, {
+            {-1.0f, -1.0f, 0.12f}, {1.0f, -1.0f, 0.12f}, {1.0f, 1.0f, 0.12f}, {-1.0f, 1.0f, 0.12f}
+        }};
+        op->tube_loft_stations = {s0, s1, s2};
+
+        const auto comp = compile_document(d);
+        REQUIRE(comp.stats.approximated_shapes == 0u);
+        REQUIRE(comp.world_edits.size() == 1u);
+        REQUIRE(comp.world_edits[0].type == sdf_engine::PrimitiveType::TubeCurve);
+
+        // Conservative world bounds must strictly enclose the widest station (sx=1.8 -> 7.2mm, sq corner ~1.4*sqrt(2)*4 ~ 7.9mm)
+        const auto& we = comp.world_edits[0];
+        const sdf::Bounds3 wb = sdf::primitive_bounds(we.type, we.transform, we.params);
+        REQUIRE(wb.lower[0] <= -20.0f);
+        REQUIRE(wb.upper[0] >= 20.0f);
+        REQUIRE(wb.lower[1] <= -6.0f);
+        REQUIRE(wb.upper[1] >= 6.0f);
+        REQUIRE(wb.lower[2] <= -6.0f);
+        REQUIRE(wb.upper[2] >= 6.0f);
+
+        // Inside spine core (< 0) vs outside extent (> 0)
+        REQUIRE(eval_comp_with_contours(comp, {-18.0f, 0.0f, 0.0f}) < -1.0f);
+        REQUIRE(eval_comp_with_contours(comp, {  0.0f, 0.0f, 0.0f}) < -1.0f);
+        REQUIRE(eval_comp_with_contours(comp, { 18.0f, 0.0f, 0.0f}) < -1.0f);
+        REQUIRE(eval_comp_with_contours(comp, {  0.0f, 12.0f, 0.0f}) > 1.5f);
+        REQUIRE(eval_comp_with_contours(comp, { 24.0f,  0.0f, 0.0f}) > 1.5f);
+
+        // At u=0.5, sx=1.8 => major axis ~ 7.2mm tilted by roll=0.6 rad around X (+X spine, Bishop N=(0,1,0), B=(0,0,-1) or rotated)
+        // Verify rotated anisotropic lobe: at radial r=5.2mm around midpoint, one angle is inside while perpendicular thin axis (ry=2.8mm) is outside!
+        bool saw_in = false, saw_out = false;
+        for (int ti = 0; ti < 16; ++ti) {
+            const float th = (6.28318530718f * float(ti)) / 16.0f;
+            const float dv = eval_comp_with_contours(comp, {0.0f, 5.0f * std::cos(th), 5.0f * std::sin(th)});
+            if (dv < -0.2f) saw_in = true;
+            if (dv > 0.2f) saw_out = true;
+        }
+        REQUIRE(saw_in);
+        REQUIRE(saw_out);
+
+        // Lipschitz sanity: finite difference gradient norm <= 1.05 across transition region
+        for (float px : {-10.0f, -5.0f, 0.0f, 5.0f, 10.0f}) {
+            const float h = 0.05f;
+            const sdf::Vec3 c{px, 4.0f, 2.0f};
+            const float gx = (eval_comp_with_contours(comp, {c.x + h, c.y, c.z}) - eval_comp_with_contours(comp, {c.x - h, c.y, c.z})) / (2.0f * h);
+            const float gy = (eval_comp_with_contours(comp, {c.x, c.y + h, c.z}) - eval_comp_with_contours(comp, {c.x, c.y - h, c.z})) / (2.0f * h);
+            const float gz = (eval_comp_with_contours(comp, {c.x, c.y, c.z + h}) - eval_comp_with_contours(comp, {c.x, c.y, c.z - h})) / (2.0f * h);
+            const float gmag = std::sqrt(gx * gx + gy * gy + gz * gz);
+            REQUIRE(gmag <= 1.05f);
+        }
+
+        // Station interpolation (+Section at u=0.25 between s0 and s1)
+        const int32_t inserted = insert_loft_station_sorted(*op, 0.25f);
+        REQUIRE(inserted == 1);
+        REQUIRE(op->tube_loft_stations.size() == 4u);
+        REQUIRE(op->tube_loft_stations[1].u == Catch::Approx(0.25f).margin(1e-4f));
+        REQUIRE(op->tube_loft_stations[1].scale_x == Catch::Approx(1.3f).margin(1e-3f));
+        REQUIRE(op->tube_loft_stations[1].scale_y == Catch::Approx(0.75f).margin(1e-3f));
+
+        // .sdfdoc & .mcsg round-trip equality
+        const auto rt_sdf = parse_mcsg_or_sdfdoc(serialize_sdfdoc(d));
+        INFO(rt_sdf.error);
+        REQUIRE(rt_sdf.ok);
+        const auto rt_mcsg = parse_mcsg_or_sdfdoc(serialize_mcsg(d));
+        INFO(rt_mcsg.error);
+        REQUIRE(rt_mcsg.ok);
+
+        const auto* op_sdf = &find_group_by_cid(rt_sdf.doc, find_object(rt_sdf.doc, oid)->cid)->ops[0];
+        const auto* op_mcsg = &find_group_by_cid(rt_mcsg.doc, rt_mcsg.doc.objects[0].cid)->ops[0];
+        REQUIRE(op_sdf->tube_struct_mode == TubeStructMode::Loft);
+        REQUIRE(op_mcsg->tube_struct_mode == TubeStructMode::Loft);
+        REQUIRE(op_sdf->tube_loft_stations.size() == 4u);
+        REQUIRE(op_mcsg->tube_loft_stations.size() == 4u);
+        REQUIRE(op_sdf->tube_loft_stations[2].roll_rad == Catch::Approx(0.6f).margin(1e-3f));
+        REQUIRE(op_mcsg->tube_loft_stations[2].roll_rad == Catch::Approx(0.6f).margin(1e-3f));
+
+        const auto comp_cur = compile_document(d);
+        const auto comp_sdf = compile_document(rt_sdf.doc);
+        const auto comp_mcsg = compile_document(rt_mcsg.doc);
+        for (const auto& pt : std::array<sdf::Vec3, 4>{{{-12, 2, 1}, {0, 3, -2}, {10, 4, 3}, {0, 12, 0}}}) {
+            const float d0 = eval_comp_with_contours(comp_cur, pt);
+            REQUIRE(eval_comp_with_contours(comp_sdf, pt) == Catch::Approx(d0).margin(1e-3f));
+            REQUIRE(eval_comp_with_contours(comp_mcsg, pt) == Catch::Approx(d0).margin(1e-3f));
+        }
+    }
+
+    // 2. Closed-loop Loft wrap-around + Contour segment limit <= 32 enforcement
+    {
+        SceneDocument d = make_blank_studio_document();
+        d.z_up_coords = false;
+        d.objects.clear();
+        d.groups.clear();
+        const uint32_t oid = add_object_with_primitive(d, "ClosedLoft", "tube");
+        auto* op = &find_group_by_cid(d, find_object(d, oid)->cid)->ops[0];
+        op->closed = true;
+        op->has_closed = true;
+        op->tube_struct_mode = TubeStructMode::Loft;
+        op->curve_points = {
+            {{-12.0f, -12.0f, 0.0f}, 3.0f, false, {}, {}, true},
+            {{ 12.0f, -12.0f, 0.0f}, 3.0f, false, {}, {}, true},
+            {{ 12.0f,  12.0f, 0.0f}, 3.0f, false, {}, {}, true},
+            {{-12.0f,  12.0f, 0.0f}, 3.0f, false, {}, {}, true},
+        };
+        std::vector<std::array<float, 3>> dense_40;
+        for (int i = 0; i < 40; ++i) {
+            const float a = (6.28318530718f * float(i)) / 40.0f;
+            dense_40.push_back({std::cos(a), std::sin(a), 0.1f});
+        }
+        const auto cr = build_loft_station_contour(dense_40, 0.0f);
+        REQUIRE(cr.valid);
+        REQUIRE(cr.segments.size() <= 32u);
+
+        op->tube_loft_stations = {
+            {0.0f, 1.0f, 1.0f, 0.0f, 0.0f, dense_40},
+            {0.5f, 1.5f, 0.8f, 0.4f, 0.0f, dense_40},
+        };
+        const auto cc = compile_document(d);
+        REQUIRE(cc.stats.approximated_shapes == 0u);
+        REQUIRE(cc.world_edits[0].type == sdf_engine::PrimitiveType::TubeCurve);
+        REQUIRE(eval_comp_with_contours(cc, {0.0f, 0.0f, 0.0f}) > 2.0f);
+    }
+}
+
+

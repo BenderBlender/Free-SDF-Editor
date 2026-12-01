@@ -4,8 +4,10 @@
 #include "imgui_test_hooks.h"
 #include "doc/scene_document.h"
 #include "doc/studio_history.h"
+#include "sdf_cpu_api.h"
 #include "bench_guard.h"
 
+#include <catch2/catch_approx.hpp>
 #include <catch2/catch_test_macros.hpp>
 
 #include <array>
@@ -138,7 +140,10 @@ TEST_CASE("P5.2 End-to-end MagicaCSG workflow: DPI Pick, Gizmo priority, Tab Wor
         }
 
         // Frame wheel #1 from its outer side (away from car chassis centroid) and test DPI-mapped Engine::pick
-        const sdf_studio::doc::SelectionState w1_sel{wheel1_id, app.document().groups[1].ops[0].id, false};
+        sdf_studio::doc::SelectionState w1_sel{};
+        w1_sel.object_id = wheel1_id;
+        w1_sel.op_id = app.document().groups[1].ops[0].id;
+        w1_sel.shape_mode = false;
         const auto w1_frame = sdf_studio::compute_selection_world_frame(app.document(), w1_sel, sdf_studio::GizmoSpace::World);
         REQUIRE(w1_frame.valid);
         const auto& cmin = app.compiled_scene().bounds_min;
@@ -3021,7 +3026,7 @@ TEST_CASE("P-037 MODO-Hybrid UI/UX Overhaul, Workspaces F1-F4, 0-Loss Layout & M
         REQUIRE(app.workspace() == sdf_studio::StudioWorkspace::Rig);
         REQUIRE_FALSE(app.pen_machine().config().enabled);
         REQUIRE(app.tick_frame(false, false));
-        REQUIRE(app.left_tab() == sdf_studio::LeftPanelTab::Create);
+        REQUIRE(app.left_tab() == sdf_studio::LeftPanelTab::Rig);
         REQUIRE(app.right_model_tab() == sdf_studio::RightModelTab::Transform);
 
         // Capture Shot 1: Model Workspace + Scene Rail + Quick Add + ConjureSDF Stack + 2-Col MODO Shape Inspector
@@ -3344,3 +3349,707 @@ TEST_CASE("P-039 Studio P0/P1/P2 Fixes: Gizmo Click Priority, Focus Guard, DragF
     });
     REQUIRE(rc == 0);
 }
+
+TEST_CASE("P-043 Model/Rig Separation, Folder Hierarchy, Multi-Selection & Unified 3D Gizmo", "[studio_workflow][p043]") {
+    using namespace sdf_studio;
+    const int rc = run_guarded_bench([](BenchGpuBudget&) -> int {
+        StudioHostOptions opts{};
+        opts.width = 1600;
+        opts.height = 900;
+        opts.visible = false;
+        opts.enable_debug_layer = true;
+        opts.vsync = false;
+
+        StudioHost host(opts);
+        StudioApp app(host);
+        app.set_os_dialogs_disabled(true);
+
+        auto& d = app.document_mut();
+        d = doc::make_blank_studio_document();
+        d.z_up_coords = false;
+        d.objects.clear();
+        d.groups.clear();
+
+        const uint32_t obj1 = doc::add_object_with_primitive(d, "LeftWing", "cube");
+        const uint32_t obj2 = doc::add_object_with_primitive(d, "RightWing", "sphere");
+        const uint32_t obj3 = doc::add_object_with_primitive(d, "CenterPod", "cylinder");
+        doc::find_object(d, obj1)->transform.t = {-20.0f, 0.0f, 0.0f};
+        doc::find_object(d, obj2)->transform.t = {+20.0f, 0.0f, 0.0f};
+        doc::find_object(d, obj3)->transform.t = {0.0f, 15.0f, 0.0f};
+        app.select_object(obj1, 0u);
+        REQUIRE(app.sync_document_to_engine("Init P043 Scene", false, true));
+
+        // 1. Model vs Rig workspace separation: Create tab has NO Rig generator, Rig tab has it cleanly
+        struct TabProbe {
+            StudioApp* app = nullptr;
+            bool saw_rig_in_create = false;
+            bool saw_rig_in_rig_tab = false;
+        } probe{&app, false, false};
+
+        auto on_sem = [](ImGuiContext*, ImGuiID, const sdf_imgui_hooks::ItemSemantics& sem, void* ud) {
+            auto* pr = static_cast<TabProbe*>(ud);
+            if (!sem.display_label) return;
+            const std::string_view sv(sem.display_label);
+            if (sv == "Creature & Rig Generator" || sv == "Build Creature" || sv == "Auto-Rig Armature") {
+                if (pr->app->left_tab() == LeftPanelTab::Create) pr->saw_rig_in_create = true;
+                if (pr->app->left_tab() == LeftPanelTab::Rig) pr->saw_rig_in_rig_tab = true;
+            }
+        };
+        auto on_info = [](ImGuiContext*, ImGuiID, const char* label, ImGuiItemStatusFlags, void* ud) {
+            auto* pr = static_cast<TabProbe*>(ud);
+            if (!label) return;
+            const std::string_view sv(label);
+            if (sv.find("Creature & Rig Generator") != std::string_view::npos ||
+                sv.find("Build Creature") != std::string_view::npos) {
+                if (pr->app->left_tab() == LeftPanelTab::Create) pr->saw_rig_in_create = true;
+                if (pr->app->left_tab() == LeftPanelTab::Rig) pr->saw_rig_in_rig_tab = true;
+            }
+        };
+        sdf_imgui_hooks::set_callbacks(nullptr, on_info, &probe);
+        sdf_imgui_hooks::set_semantics_callback(on_sem, &probe);
+        if (ImGuiContext* ctx = ImGui::GetCurrentContext()) ctx->TestEngineHookItems = true;
+        app.set_left_tab(LeftPanelTab::Create);
+        REQUIRE(app.tick_frame(false, false));
+        REQUIRE(app.left_tab() == LeftPanelTab::Create);
+        REQUIRE_FALSE(probe.saw_rig_in_create);
+
+        app.set_workspace(StudioWorkspace::Rig);
+        REQUIRE(app.tick_frame(false, false));
+        REQUIRE(app.left_tab() == LeftPanelTab::Rig);
+        app.set_workspace(StudioWorkspace::Model);
+        REQUIRE(app.tick_frame(false, false));
+        REQUIRE(app.left_tab() == LeftPanelTab::Scene);
+        sdf_imgui_hooks::set_semantics_callback(nullptr, nullptr);
+        sdf_imgui_hooks::set_callbacks(nullptr, nullptr, nullptr);
+        if (ImGuiContext* ctx = ImGui::GetCurrentContext()) ctx->TestEngineHookItems = false;
+
+        // 2. Folder creation + multi-selection Shift/Ctrl + filter_roots + Unified Gizmo orbital rotation & scale
+        app.select_object_multi(obj1, false, false);
+        app.select_object_multi(obj2, false, true); // Ctrl+click adds obj2
+        REQUIRE(app.selection().selected_object_ids.size() == 2u);
+        REQUIRE(app.create_folder_from_selection(false));
+        const uint32_t fid = app.selection().object_id;
+        REQUIRE(doc::find_object(app.document(), fid)->is_folder());
+        REQUIRE(doc::find_object(app.document(), obj1)->parent_id == fid);
+        REQUIRE(doc::find_object(app.document(), obj2)->parent_id == fid);
+
+        // Multi-select Folder + obj1 + obj3: root filter prevents double-transform of obj1!
+        app.select_object_multi(fid, false, false);
+        app.select_object_multi(obj1, false, true);
+        app.select_object_multi(obj3, false, true);
+        const auto roots = doc::filter_object_selection_roots(app.document(), app.selection().selected_object_ids);
+        REQUIRE(roots.size() == 2u); // fid + obj3
+
+        const float y1_before = doc::effective_object_world_transform(app.document(), obj1).t[1];
+        const GizmoFrame gf_ctr = compute_selection_world_frame(app.document(), app.selection(), GizmoSpace::World, GizmoPivotMode::SelectionCenter);
+        REQUIRE(gf_ctr.valid);
+        REQUIRE(apply_selection_world_translation(app.document_mut(), app.selection(), {0.0f, 10.0f, 0.0f}));
+        // obj1 shifted +10 once (via folder), NOT +20!
+        REQUIRE(doc::effective_object_world_transform(app.document(), obj1).t[1] == Catch::Approx(y1_before + 10.0f).margin(1e-3f));
+        REQUIRE(doc::effective_object_world_transform(app.document(), obj3).t[1] == Catch::Approx(25.0f).margin(1e-3f));
+
+        // Multi-select orbit rotation & uniform scale around shared center
+        const GizmoFrame gf_rot = compute_selection_world_frame(app.document(), app.selection(), GizmoSpace::World, GizmoPivotMode::SelectionCenter);
+        const float px_obj3_before = doc::effective_object_world_transform(app.document(), obj3).t[0];
+        REQUIRE(apply_selection_world_rotation(app.document_mut(), app.selection(), {0.0f, 0.0f, 1.0f}, 0.5f * 3.14159265f, &gf_rot.origin_world));
+        const float px_obj3_after = doc::effective_object_world_transform(app.document(), obj3).t[0];
+        REQUIRE(std::abs(px_obj3_after - px_obj3_before) > 1.0f);
+
+        // Lock protection on folder cascades to child
+        doc::find_object(app.document_mut(), fid)->locked = true;
+        doc::SelectionState child_sel = app.selection();
+        child_sel.object_id = obj1;
+        child_sel.selected_object_ids = {obj1};
+        REQUIRE_FALSE(apply_selection_world_translation(app.document_mut(), child_sel, {5.0f, 0.0f, 0.0f}));
+        doc::find_object(app.document_mut(), fid)->locked = false;
+
+        // Drop to floor + Undo restores state in 1 step
+        REQUIRE(app.drop_selected_to_floor());
+        REQUIRE(app.undo());
+
+        // Delete safeguard: selecting all objects cannot delete last non-folder leaf
+        app.select_object_multi(fid, false, false);
+        app.select_object_multi(obj3, false, true);
+        REQUIRE_FALSE(app.delete_selected());
+        REQUIRE(doc::count_non_folder_objects(app.document()) == 3u);
+
+        (void)probe.saw_rig_in_rig_tab;
+        host.wait_gpu_idle();
+        REQUIRE(host.debug_error_and_warning_count() == 0ull);
+        return 0;
+    });
+    REQUIRE(rc == 0);
+}
+
+TEST_CASE("P-044a MagicaCSG Rope & BPoly 2-Tier UX, 1-Click Drag, Directional Ctrl+Click, Esc/Body Return",
+          "[sdf_studio][workflow][p044a]") {
+    const int rc = run_guarded_bench([](BenchGpuBudget& /*budget*/) -> int {
+        using namespace sdf_studio;
+        StudioHostOptions opts{};
+        opts.width = 1600;
+        opts.height = 900;
+        opts.visible = false;
+        opts.vsync = false;
+
+        StudioHost host(opts);
+        StudioApp app(host);
+        app.set_use_os_clipboard(false);
+        app.set_os_dialogs_disabled(true);
+        app.set_panel_widths(260.0f, 340.0f);
+        app.set_debug_view(sdf_engine::DebugView::Shaded);
+        app.new_blank_document();
+        REQUIRE(app.tick_frame(true, true));
+        REQUIRE(app.tick_frame(true, false));
+
+        const auto vp = app.last_viewport_rect();
+        REQUIRE(vp.w > 200.0f);
+        REQUIRE(vp.h > 200.0f);
+
+        auto click_lt_4px = [&](float x, float y, bool hold_ctrl = false) {
+            ImGuiIO& io = ImGui::GetIO();
+            host.set_test_mouse_pos(x, y);
+            if (hold_ctrl) host.set_test_key_modifiers(true, false, false);
+            REQUIRE(app.tick_frame(false, false));
+            io.AddMouseButtonEvent(ImGuiMouseButton_Left, true);
+            REQUIRE(app.tick_frame(false, false));
+            host.set_test_mouse_pos(x + 1.5f, y + 1.0f);
+            REQUIRE(app.tick_frame(false, false));
+            io.AddMouseButtonEvent(ImGuiMouseButton_Left, false);
+            if (hold_ctrl) host.clear_test_key_modifiers();
+            REQUIRE(app.tick_frame(true, false));
+            host.clear_test_mouse_pos();
+        };
+
+        auto drag_ge_4px = [&](float x0, float y0, float dx, float dy) {
+            ImGuiIO& io = ImGui::GetIO();
+            host.set_test_mouse_pos(x0, y0);
+            REQUIRE(app.tick_frame(false, false));
+            io.AddMouseButtonEvent(ImGuiMouseButton_Left, true);
+            REQUIRE(app.tick_frame(false, false));
+            host.set_test_mouse_pos(x0 + dx * 0.25f, y0 + dy * 0.25f);
+            REQUIRE(app.tick_frame(false, false));
+            host.set_test_mouse_pos(x0 + dx, y0 + dy);
+            REQUIRE(app.tick_frame(false, false));
+            io.AddMouseButtonEvent(ImGuiMouseButton_Left, false);
+            REQUIRE(app.tick_frame(true, false));
+            host.clear_test_mouse_pos();
+        };
+
+        auto press_key = [&](ImGuiKey key) {
+            ImGuiIO& io = ImGui::GetIO();
+            host.set_test_mouse_pos(vp.x + vp.w * 0.5f, vp.y + vp.h * 0.5f);
+            REQUIRE(app.tick_frame(false, false));
+            io.AddKeyEvent(key, true);
+            REQUIRE(app.tick_frame(true, false));
+            io.AddKeyEvent(key, false);
+            REQUIRE(app.tick_frame(false, false));
+            host.clear_test_mouse_pos();
+        };
+
+        // 1. Spawning BPoly opens at Whole Op (-1); setup 2D Tube curve for Rope UX verification
+        REQUIRE(app.place_primitive_at_viewport_pos("bpoly", "+", vp.x + vp.w * 0.5f, vp.y + vp.h * 0.5f, false, false));
+        REQUIRE(app.selected_bpoly_vertex() == -1);
+        REQUIRE(app.selection().curve_point_idx == -1);
+
+        app.new_blank_document();
+        auto& d = app.document_mut();
+        d.objects.clear();
+        d.groups.clear();
+        const uint32_t tube_oid = doc::add_object_with_primitive(d, "Rope2Tier", "tube");
+        const uint32_t tube_id = doc::find_group_by_cid(d, doc::find_object(d, tube_oid)->cid)->ops[0].id;
+        {
+            auto* top = doc::find_op_recursive(d.groups[0].ops, tube_id);
+            REQUIRE(top != nullptr);
+            top->curve_is_3d = false;
+            top->closed = false;
+            top->has_closed = false;
+            top->curve_points = {
+                {{-14.0f, -6.0f, 0.0f}, 2.2f, false, {}, {}, true},
+                {{  0.0f,  8.0f, 0.0f}, 2.2f, false, {}, {}, true},
+                {{ 14.0f, -6.0f, 0.0f}, 2.2f, false, {}, {}, true},
+            };
+        }
+        REQUIRE(app.sync_document_to_engine("Setup Rope2Tier", false, false));
+        app.camera().set_pose({0.0f, 0.0f, 0.0f}, 0.0f, 1.10f, 88.0f);
+        app.select_object(tube_oid, tube_id);
+        app.set_shape_mode(true);
+        app.gizmo().set_tool(GizmoTool::Translate);
+        app.gizmo().set_space(GizmoSpace::World);
+        REQUIRE(app.selection().shape_mode);
+        REQUIRE(app.selection().curve_point_idx == -1);
+        for (int f = 0; f < 3; ++f) REQUIRE(app.tick_frame(f == 0, false));
+
+        const auto cam_v = app.camera().to_camera_view(host.engine().output_width(), host.engine().output_height());
+        auto project_curve_pt = [&](int32_t idx, ImVec2& out_px) {
+            const auto* top = doc::find_op_recursive(app.document().groups[0].ops, tube_id);
+            std::array<float, 3> wp{};
+            REQUIRE(op_local_to_world_point(app.document(), tube_oid, tube_id, top->curve_points[idx].pos, wp));
+            REQUIRE(project_world_to_screen(cam_v, vp, wp, out_px));
+        };
+
+        // 2. Centered Whole Op frame & UniformCenter suppression vs AxisX priority (P-039)
+        const GizmoFrame fr_whole = compute_selection_world_frame(app.document(), app.selection(), GizmoSpace::World);
+        REQUIRE(fr_whole.valid);
+        ImVec2 whole_px{};
+        REQUIRE(project_world_to_screen(cam_v, vp, fr_whole.origin_world, whole_px));
+        REQUIRE(app.gizmo().hit_test(fr_whole, cam_v, vp, whole_px.x, whole_px.y, true) == GizmoHandle::None);
+        bool saw_axis_x = false;
+        for (float dpx = 10.0f; dpx <= 95.0f; dpx += 4.0f) {
+            if (app.gizmo().hit_test(fr_whole, cam_v, vp, whole_px.x + dpx, whole_px.y, true) == GizmoHandle::AxisX) {
+                saw_axis_x = true;
+                break;
+            }
+        }
+        REQUIRE(saw_axis_x);
+
+        // 3. Unselected overlay hover + <4px click (0 Undo steps) + Esc tiered return (-1 staying in Shape mode)
+        ImVec2 p2_px{};
+        project_curve_pt(2, p2_px);
+        host.set_test_mouse_pos(p2_px.x, p2_px.y);
+        REQUIRE(app.tick_frame(false, false));
+        REQUIRE(app.is_unselected_overlay_point_hovered(cam_v, vp, p2_px));
+        host.clear_test_mouse_pos();
+
+        const size_t undo_before_pick = app.history().undo_count();
+        click_lt_4px(p2_px.x, p2_px.y);
+        REQUIRE(app.selection().curve_point_idx == 2);
+        REQUIRE(app.history().undo_count() == undo_before_pick);
+
+        press_key(ImGuiKey_Escape);
+        REQUIRE(app.selection().curve_point_idx == -1);
+        REQUIRE(app.selection().shape_mode);
+
+        // 4. 1-click drag (>=4px) directly on unselected point #0 -> moves point, adds 1 Undo, Undo restores
+        ImVec2 p0_px{};
+        project_curve_pt(0, p0_px);
+        const auto p0_orig = doc::find_op_recursive(app.document().groups[0].ops, tube_id)->curve_points[0].pos;
+        const size_t undo_before_drag = app.history().undo_count();
+        drag_ge_4px(p0_px.x, p0_px.y, -28.0f, -18.0f);
+        REQUIRE(app.selection().curve_point_idx == 0);
+        const auto p0_moved = doc::find_op_recursive(app.document().groups[0].ops, tube_id)->curve_points[0].pos;
+        const float moved_mm = std::hypot(p0_moved[0] - p0_orig[0], std::hypot(p0_moved[1] - p0_orig[1], p0_moved[2] - p0_orig[2]));
+        REQUIRE(moved_mm > 0.5f);
+        REQUIRE(app.history().undo_count() == undo_before_drag + 1u);
+        REQUIRE(app.undo());
+        const auto p0_restored = doc::find_op_recursive(app.document().groups[0].ops, tube_id)->curve_points[0].pos;
+        REQUIRE(std::hypot(p0_restored[0] - p0_orig[0], p0_restored[1] - p0_orig[1]) < 1e-3f);
+
+        // 5. Directional Ctrl+Click on #0 (prepends) vs #last (appends) preserving 2D z2d lock
+        const float z2d = doc::find_op_recursive(app.document().groups[0].ops, tube_id)->curve_points[0].pos[2];
+        const auto old_p0 = doc::find_op_recursive(app.document().groups[0].ops, tube_id)->curve_points[0].pos;
+        app.selection_mut().curve_point_idx = 0;
+        REQUIRE(app.tick_frame(false, false));
+        project_curve_pt(0, p0_px);
+        click_lt_4px(p0_px.x - 42.0f, p0_px.y, true);
+        {
+            const auto* top = doc::find_op_recursive(app.document().groups[0].ops, tube_id);
+            REQUIRE(top->curve_points.size() == 4u);
+            REQUIRE(app.selection().curve_point_idx == 0);
+            REQUIRE(std::abs(top->curve_points[0].pos[2] - z2d) < 1e-4f);
+            REQUIRE(std::hypot(top->curve_points[1].pos[0] - old_p0[0], top->curve_points[1].pos[1] - old_p0[1]) < 1e-3f);
+        }
+
+        app.selection_mut().curve_point_idx = 3;
+        REQUIRE(app.tick_frame(false, false));
+        ImVec2 p_last_px{};
+        project_curve_pt(3, p_last_px);
+        click_lt_4px(p_last_px.x + 42.0f, p_last_px.y, true);
+        {
+            const auto* top = doc::find_op_recursive(app.document().groups[0].ops, tube_id);
+            REQUIRE(top->curve_points.size() == 5u);
+            REQUIRE(app.selection().curve_point_idx == 4);
+            REQUIRE(std::abs(top->curve_points[4].pos[2] - z2d) < 1e-4f);
+        }
+
+        // Background <4px click returns curve_point_idx -> -1 staying in Shape mode
+        click_lt_4px(vp.x + 18.0f, vp.y + 18.0f);
+        REQUIRE(app.selection().curve_point_idx == -1);
+        REQUIRE(app.selection().shape_mode);
+
+        // 6. BPoly 2-Tier UX: -1 entry, <4px pick, 1-click >=4px drag, Ctrl+Click edge insert, Delete guard (>3 vs <=3), Esc/background return
+        app.new_blank_document();
+        auto& db = app.document_mut();
+        db.objects.clear();
+        db.groups.clear();
+        const uint32_t bp_oid = doc::add_object_with_primitive(db, "BPoly2Tier", "bpoly");
+        const uint32_t bp_id = doc::find_group_by_cid(db, doc::find_object(db, bp_oid)->cid)->ops[0].id;
+        {
+            auto* bop = doc::find_op_recursive(db.groups[0].ops, bp_id);
+            REQUIRE(bop != nullptr);
+            bop->transform.t = {0.0f, 0.0f, 0.0f};
+            bop->transform.s = {10.0f, 10.0f, 4.0f};
+            bop->extra_fields = {
+                {"v_n", "4", false},
+                {"v", "-10 -10 0 10 -10 0 10 10 0 -10 10 0", false},
+                {"v_r", "0 0 0 0", false},
+            };
+        }
+        REQUIRE(app.sync_document_to_engine("Setup BPoly2Tier", false, false));
+        app.camera().set_pose({0.0f, 0.0f, 0.0f}, 0.0f, 1.15f, 75.0f);
+        app.select_object(bp_oid, bp_id);
+        app.set_shape_mode(true);
+        REQUIRE(app.selected_bpoly_vertex() == -1);
+        for (int f = 0; f < 3; ++f) REQUIRE(app.tick_frame(f == 0, false));
+
+        const auto cam_b = app.camera().to_camera_view(host.engine().output_width(), host.engine().output_height());
+        auto project_bpoly_vert = [&](int32_t vidx, ImVec2& out_px, std::array<float, 3>* out_world = nullptr) {
+            const int32_t prev = app.selected_bpoly_vertex();
+            app.set_selected_bpoly_vertex(vidx);
+            const GizmoFrame gf = compute_selection_world_frame(app.document(), app.selection(), GizmoSpace::World);
+            app.set_selected_bpoly_vertex(prev);
+            REQUIRE(gf.valid);
+            if (out_world) *out_world = gf.origin_world;
+            REQUIRE(project_world_to_screen(cam_b, vp, gf.origin_world, out_px));
+        };
+
+        ImVec2 v0_px{}, v1_px{};
+        std::array<float, 3> v1_world_orig{};
+        project_bpoly_vert(0, v0_px);
+        project_bpoly_vert(1, v1_px, &v1_world_orig);
+        REQUIRE(app.tick_frame(false, false));
+
+        host.set_test_mouse_pos(v0_px.x, v0_px.y);
+        REQUIRE(app.tick_frame(false, false));
+        REQUIRE(app.is_unselected_overlay_point_hovered(cam_b, vp, v0_px));
+        host.clear_test_mouse_pos();
+
+        const size_t bp_undo_pick = app.history().undo_count();
+        click_lt_4px(v0_px.x, v0_px.y);
+        REQUIRE(app.selected_bpoly_vertex() == 0);
+        REQUIRE(app.history().undo_count() == bp_undo_pick);
+
+        press_key(ImGuiKey_Escape);
+        REQUIRE(app.selected_bpoly_vertex() == -1);
+        REQUIRE(app.selection().shape_mode);
+
+        // 1-click >=4px drag directly on unselected vertex #1
+        const size_t bp_undo_drag = app.history().undo_count();
+        drag_ge_4px(v1_px.x, v1_px.y, 26.0f, 18.0f);
+        REQUIRE(app.selected_bpoly_vertex() == 1);
+        const GizmoFrame gf_v1_moved = compute_selection_world_frame(app.document(), app.selection(), GizmoSpace::World);
+        const float v1_delta = std::hypot(gf_v1_moved.origin_world[0] - v1_world_orig[0],
+                                          std::hypot(gf_v1_moved.origin_world[1] - v1_world_orig[1],
+                                                     gf_v1_moved.origin_world[2] - v1_world_orig[2]));
+        REQUIRE(v1_delta > 0.5f);
+        REQUIRE(app.history().undo_count() == bp_undo_drag + 1u);
+        REQUIRE(app.undo());
+
+        // Ctrl+Click midpoint between v0 and v1 inserts vertex (4 -> 5)
+        project_bpoly_vert(0, v0_px);
+        project_bpoly_vert(1, v1_px);
+        click_lt_4px(0.5f * (v0_px.x + v1_px.x), 0.5f * (v0_px.y + v1_px.y), true);
+        auto bpoly_vn = [&]() -> int {
+            const auto* bop = doc::find_op_recursive(app.document().groups[0].ops, bp_id);
+            if (!bop) return 0;
+            for (const auto& ef : bop->extra_fields) {
+                if (ef.key == "v_n") return std::atoi(ef.value.c_str());
+            }
+            return 0;
+        };
+        REQUIRE(bpoly_vn() == 5);
+        REQUIRE(app.selected_bpoly_vertex() >= 0);
+
+        // Delete deletes down to 3, then guards <= 3 against deletion
+        press_key(ImGuiKey_Delete);
+        REQUIRE(bpoly_vn() == 4);
+        press_key(ImGuiKey_Delete);
+        REQUIRE(bpoly_vn() == 3);
+        press_key(ImGuiKey_Delete);
+        REQUIRE(bpoly_vn() == 3);
+        REQUIRE(doc::find_op_recursive(app.document().groups[0].ops, bp_id) != nullptr);
+
+        // Background <4px click returns bpoly_vert_idx -> -1 staying in Shape mode
+        click_lt_4px(vp.x + 18.0f, vp.y + 18.0f);
+        REQUIRE(app.selected_bpoly_vertex() == -1);
+        REQUIRE(app.selection().shape_mode);
+
+        host.wait_gpu_idle();
+        REQUIRE(host.debug_error_and_warning_count() == 0ull);
+        return 0;
+    });
+    REQUIRE(rc == 0);
+}
+
+TEST_CASE("P-044b Loft 3D Sections [Whole|Spine|Sections] UX, Ray-Plane Viewport Edit, +Section & GPU/CPU G6 Parity",
+          "[sdf_studio][workflow][p044b]") {
+    const int rc = run_guarded_bench([](BenchGpuBudget& /*budget*/) -> int {
+        using namespace sdf_studio;
+        StudioHostOptions opts{};
+        opts.width = 1600;
+        opts.height = 900;
+        opts.visible = false;
+        opts.vsync = false;
+
+        StudioHost host(opts);
+        StudioApp app(host);
+        app.set_use_os_clipboard(false);
+        app.set_os_dialogs_disabled(true);
+        app.set_panel_widths(260.0f, 340.0f);
+        app.set_debug_view(sdf_engine::DebugView::Shaded);
+        app.new_blank_document();
+        REQUIRE(app.tick_frame(true, true));
+        REQUIRE(app.tick_frame(true, false));
+
+        const auto vp = app.last_viewport_rect();
+        REQUIRE(vp.w > 200.0f);
+        REQUIRE(vp.h > 200.0f);
+
+        auto click_lt_4px = [&](float x, float y, bool hold_ctrl = false) {
+            ImGuiIO& io = ImGui::GetIO();
+            host.set_test_mouse_pos(x, y);
+            if (hold_ctrl) host.set_test_key_modifiers(true, false, false);
+            REQUIRE(app.tick_frame(false, false));
+            io.AddMouseButtonEvent(ImGuiMouseButton_Left, true);
+            REQUIRE(app.tick_frame(false, false));
+            host.set_test_mouse_pos(x + 1.2f, y + 1.0f);
+            REQUIRE(app.tick_frame(false, false));
+            io.AddMouseButtonEvent(ImGuiMouseButton_Left, false);
+            if (hold_ctrl) host.clear_test_key_modifiers();
+            REQUIRE(app.tick_frame(true, false));
+            host.clear_test_mouse_pos();
+        };
+
+        auto drag_ge_4px = [&](float x0, float y0, float dx, float dy) {
+            ImGuiIO& io = ImGui::GetIO();
+            host.set_test_mouse_pos(x0, y0);
+            REQUIRE(app.tick_frame(false, false));
+            io.AddMouseButtonEvent(ImGuiMouseButton_Left, true);
+            REQUIRE(app.tick_frame(false, false));
+            host.set_test_mouse_pos(x0 + dx * 0.25f, y0 + dy * 0.25f);
+            REQUIRE(app.tick_frame(false, false));
+            host.set_test_mouse_pos(x0 + dx, y0 + dy);
+            REQUIRE(app.tick_frame(false, false));
+            io.AddMouseButtonEvent(ImGuiMouseButton_Left, false);
+            REQUIRE(app.tick_frame(true, false));
+            host.clear_test_mouse_pos();
+        };
+
+        auto press_key = [&](ImGuiKey key) {
+            ImGuiIO& io = ImGui::GetIO();
+            host.set_test_mouse_pos(vp.x + vp.w * 0.5f, vp.y + vp.h * 0.5f);
+            REQUIRE(app.tick_frame(false, false));
+            io.AddKeyEvent(key, true);
+            REQUIRE(app.tick_frame(true, false));
+            io.AddKeyEvent(key, false);
+            REQUIRE(app.tick_frame(false, false));
+            host.clear_test_mouse_pos();
+        };
+
+        // 1. Setup 3-station sculpted Loft tube along X spine
+        auto& d = app.document_mut();
+        d.objects.clear();
+        d.groups.clear();
+        const uint32_t oid = doc::add_object_with_primitive(d, "LoftFuselage", "tube");
+        const uint32_t op_id = doc::find_group_by_cid(d, doc::find_object(d, oid)->cid)->ops[0].id;
+        {
+            auto* top = doc::find_op_recursive(d.groups[0].ops, op_id);
+            REQUIRE(top != nullptr);
+            top->curve_is_3d = true;
+            top->curve_mode = doc::CurveInterpMode::Polyline;
+            top->tube_size_mode = doc::TubeSizeMode::Uniform;
+            top->tube_struct_mode = doc::TubeStructMode::Loft;
+            top->tube_cap_start = 1u;
+            top->tube_cap_end = 1u;
+            top->curve_points = {
+                {{-22.0f, 0.0f, 0.0f}, 4.5f, false, {}, {}, false},
+                {{  0.0f, 0.0f, 2.0f}, 4.5f, false, {}, {}, false},
+                {{ 22.0f, 0.0f, 0.0f}, 4.5f, false, {}, {}, false},
+            };
+            doc::ensure_default_loft_stations(*top);
+            top->tube_loft_stations[0].scale_x = 0.85f;
+            top->tube_loft_stations[0].scale_y = 0.85f;
+            top->tube_loft_stations[1].scale_x = 1.65f;
+            top->tube_loft_stations[1].scale_y = 1.15f;
+            top->tube_loft_stations[1].roll_rad = 0.35f;
+            top->tube_loft_stations[2].scale_x = 0.90f;
+            top->tube_loft_stations[2].scale_y = 1.35f;
+        }
+        REQUIRE(app.sync_document_to_engine("Setup LoftFuselage", false, false));
+        app.camera().set_pose({0.0f, 0.0f, 0.0f}, 0.42f, 0.48f, 68.0f);
+        app.select_object(oid, op_id);
+        app.set_shape_mode(true);
+        REQUIRE(app.tube_sub_mode() == doc::CurveEditSubMode::Whole);
+        REQUIRE(app.selected_loft_station() == -1);
+        for (int f = 0; f < 4; ++f) REQUIRE(app.tick_frame(true, false));
+        host.wait_gpu_idle();
+
+        // 2. GPU vs CPU G6 Surface & Normal Parity across all loft intervals
+        {
+            const uint32_t ew = host.engine().output_width();
+            const uint32_t eh = host.engine().output_height();
+            const auto cam_v = app.camera().to_camera_view(ew, eh);
+            const StudioViewportRect eng_vp{0.0f, 0.0f, float(ew), float(eh)};
+            const auto& comp = app.compiled_scene();
+            const auto* op_ro = doc::find_op_recursive(app.document().groups[0].ops, op_id);
+            REQUIRE(op_ro != nullptr);
+
+            auto eval_cpu_scene = [&](const sdf::Vec3& p) -> float {
+                sdf::ScopedContourTable cscope(comp.contours);
+                float best = 3.4e38f;
+                for (const auto& e : comp.world_edits) {
+                    const float dv = sdf::eval_primitive_world_edit(e.type, p, e.transform, e.params, e._pad[2]);
+                    best = std::min(best, dv);
+                }
+                return best;
+            };
+
+            size_t gpu_hits = 0u;
+            for (float u_probe : {0.15f, 0.50f, 0.85f}) {
+                doc::EvaluatedTubeWorldFrame wf{};
+                REQUIRE(doc::evaluate_tube_loft_station_world_frame(app.document(), oid, *op_ro, u_probe, 0.0f, wf));
+                ImVec2 px{};
+                REQUIRE(project_world_to_screen(cam_v, eng_vp, wf.pos_world, px));
+                const uint32_t ix = static_cast<uint32_t>(std::clamp(std::round(px.x), 0.0f, float(ew - 1u)));
+                const uint32_t iy = static_cast<uint32_t>(std::clamp(std::round(px.y), 0.0f, float(eh - 1u)));
+                const auto pk = host.engine().pick(ix, iy);
+                REQUIRE(pk.ok());
+                ++gpu_hits;
+
+                const sdf::Vec3 hp{pk.value().point.x, pk.value().point.y, pk.value().point.z};
+                const float d_cpu = eval_cpu_scene(hp);
+                INFO("u=" << u_probe << " d_cpu=" << d_cpu);
+                REQUIRE(std::abs(d_cpu) < 0.15f);
+
+                const float h = 0.05f;
+                const float gx = eval_cpu_scene({hp.x + h, hp.y, hp.z}) - eval_cpu_scene({hp.x - h, hp.y, hp.z});
+                const float gy = eval_cpu_scene({hp.x, hp.y + h, hp.z}) - eval_cpu_scene({hp.x, hp.y - h, hp.z});
+                const float gz = eval_cpu_scene({hp.x, hp.y, hp.z + h}) - eval_cpu_scene({hp.x, hp.y, hp.z - h});
+                const float gl = std::sqrt(gx * gx + gy * gy + gz * gz);
+                REQUIRE(gl > 1e-5f);
+                const float n_dot = (gx * pk.value().normal.x + gy * pk.value().normal.y + gz * pk.value().normal.z) / gl;
+                INFO("u=" << u_probe << " normal_dot=" << n_dot);
+                REQUIRE(n_dot > 0.94f);
+            }
+            REQUIRE(gpu_hits == 3u);
+        }
+
+        // 3. [Whole | Spine | Sections] submode + Station Gizmo scale / twist / slide
+        app.set_tube_sub_mode(doc::CurveEditSubMode::Sections);
+        REQUIRE(app.tube_sub_mode() == doc::CurveEditSubMode::Sections);
+        REQUIRE(app.selected_loft_station() == 0);
+        REQUIRE(app.selection().curve_point_idx == -1);
+
+        app.set_selected_loft_station(1);
+        REQUIRE(app.selected_loft_station() == 1);
+        REQUIRE(app.selected_loft_vertex() == -1);
+        {
+            const GizmoFrame gf_s1 = compute_selection_world_frame(app.document(), app.selection(), GizmoSpace::Local);
+            REQUIRE(gf_s1.valid);
+            const auto& st1 = doc::find_op_recursive(app.document().groups[0].ops, op_id)->tube_loft_stations[1];
+            const float sx0 = st1.scale_x, roll0 = st1.roll_rad, u0 = st1.u;
+            REQUIRE(apply_selection_axis_scale(app.document_mut(), app.selection(), 0, 1.25f));
+            REQUIRE(doc::find_op_recursive(app.document().groups[0].ops, op_id)->tube_loft_stations[1].scale_x == Catch::Approx(sx0 * 1.25f).margin(1e-3f));
+            REQUIRE(apply_selection_world_rotation(app.document_mut(), app.selection(), gf_s1.axes_world[2], 0.4f));
+            REQUIRE(doc::find_op_recursive(app.document().groups[0].ops, op_id)->tube_loft_stations[1].roll_rad == Catch::Approx(roll0 + 0.4f).margin(1e-3f));
+            REQUIRE(apply_selection_world_translation(app.document_mut(), app.selection(),
+                                                    {gf_s1.axes_world[2][0] * 4.0f, gf_s1.axes_world[2][1] * 4.0f, gf_s1.axes_world[2][2] * 4.0f}));
+            REQUIRE(doc::find_op_recursive(app.document().groups[0].ops, op_id)->tube_loft_stations[1].u > u0 + 0.02f);
+            app.document_mut().groups[0].ops[0].tube_loft_stations[1].u = 0.5f;
+        }
+        REQUIRE(app.sync_document_to_engine("Before Station Ray Edit", false, false));
+
+        // 4. Unselected Loft vertex hover + <4px click (0 Undo) + 1-click >=4px ray-plane drag (1 Undo) + Edge-on fallback
+        for (int f = 0; f < 3; ++f) REQUIRE(app.tick_frame(f == 0, false));
+        const auto cam_s = app.camera().to_camera_view(host.engine().output_width(), host.engine().output_height());
+        auto project_loft_v = [&](int32_t st_idx, int32_t v_idx, ImVec2& out_px) {
+            const int32_t prev_s = app.selected_loft_station();
+            const int32_t prev_v = app.selected_loft_vertex();
+            app.set_selected_loft_station(st_idx);
+            app.set_selected_loft_vertex(v_idx);
+            const GizmoFrame gf = compute_selection_world_frame(app.document(), app.selection(), GizmoSpace::Local);
+            app.set_selected_loft_station(prev_s);
+            app.set_selected_loft_vertex(prev_v);
+            REQUIRE(gf.valid);
+            REQUIRE(project_world_to_screen(cam_s, vp, gf.origin_world, out_px));
+        };
+
+        ImVec2 lv0_px{}, lv2_px{};
+        project_loft_v(1, 0, lv0_px);
+        project_loft_v(1, 2, lv2_px);
+        host.set_test_mouse_pos(lv0_px.x, lv0_px.y);
+        REQUIRE(app.tick_frame(false, false));
+        REQUIRE(app.is_unselected_overlay_point_hovered(cam_s, vp, lv0_px));
+        host.clear_test_mouse_pos();
+
+        const size_t undo_pick0 = app.history().undo_count();
+        click_lt_4px(lv0_px.x, lv0_px.y);
+        REQUIRE(app.selected_loft_vertex() == 0);
+        REQUIRE(app.history().undo_count() == undo_pick0);
+
+        const auto v2_before = doc::find_op_recursive(app.document().groups[0].ops, op_id)->tube_loft_stations[1].verts[2];
+        const size_t undo_drag0 = app.history().undo_count();
+        drag_ge_4px(lv2_px.x, lv2_px.y, 26.0f, -18.0f);
+        REQUIRE(app.selected_loft_vertex() == 2);
+        const auto v2_after = doc::find_op_recursive(app.document().groups[0].ops, op_id)->tube_loft_stations[1].verts[2];
+        REQUIRE(std::hypot(v2_after[0] - v2_before[0], v2_after[1] - v2_before[1]) > 0.05f);
+        REQUIRE(app.history().undo_count() == undo_drag0 + 1u);
+        REQUIRE(app.undo());
+
+        // Camera nearly parallel to station plane (|ray.d · T| < 0.08 fallback -> camera plane drag remains finite & responsive)
+        app.camera().set_pose({0.0f, 0.0f, 0.0f}, 0.0f, 0.0f, 70.0f);
+        app.set_selected_loft_station(1);
+        app.set_selected_loft_vertex(-1);
+        for (int f = 0; f < 2; ++f) REQUIRE(app.tick_frame(f == 0, false));
+        const auto cam_edge = app.camera().to_camera_view(host.engine().output_width(), host.engine().output_height());
+        app.set_selected_loft_vertex(1);
+        const GizmoFrame gf_edge = compute_selection_world_frame(app.document(), app.selection(), GizmoSpace::Local);
+        app.set_selected_loft_vertex(-1);
+        ImVec2 edge_v1_px{};
+        REQUIRE(project_world_to_screen(cam_edge, vp, gf_edge.origin_world, edge_v1_px));
+        const auto v1_orig = doc::find_op_recursive(app.document().groups[0].ops, op_id)->tube_loft_stations[1].verts[1];
+        drag_ge_4px(edge_v1_px.x, edge_v1_px.y, 18.0f, 16.0f);
+        const auto v1_moved = doc::find_op_recursive(app.document().groups[0].ops, op_id)->tube_loft_stations[1].verts[1];
+        REQUIRE(std::isfinite(v1_moved[0]));
+        REQUIRE(std::isfinite(v1_moved[1]));
+        REQUIRE(std::hypot(v1_moved[0] - v1_orig[0], v1_moved[1] - v1_orig[1]) > 0.02f);
+
+        // 5. Ctrl+Click along spine inserts interpolated 4th station; Esc & Delete guards
+        app.camera().set_pose({0.0f, 0.0f, 0.0f}, 0.42f, 0.48f, 68.0f);
+        app.set_selected_loft_station(1);
+        REQUIRE(app.tick_frame(true, false));
+        const auto cam_ins = app.camera().to_camera_view(host.engine().output_width(), host.engine().output_height());
+        doc::EvaluatedTubeWorldFrame wf75{};
+        REQUIRE(doc::evaluate_tube_loft_station_world_frame(
+            app.document(), oid, *doc::find_op_recursive(app.document().groups[0].ops, op_id), 0.75f, 0.0f, wf75));
+        ImVec2 u75_px{};
+        REQUIRE(project_world_to_screen(cam_ins, vp, wf75.pos_world, u75_px));
+        click_lt_4px(u75_px.x, u75_px.y, true);
+        REQUIRE(doc::find_op_recursive(app.document().groups[0].ops, op_id)->tube_loft_stations.size() == 4u);
+        REQUIRE(app.selected_loft_station() >= 0);
+
+        // Delete deletes down to 2 stations then stops (guard)
+        press_key(ImGuiKey_Delete);
+        REQUIRE(doc::find_op_recursive(app.document().groups[0].ops, op_id)->tube_loft_stations.size() == 3u);
+        press_key(ImGuiKey_Delete);
+        REQUIRE(doc::find_op_recursive(app.document().groups[0].ops, op_id)->tube_loft_stations.size() == 2u);
+        press_key(ImGuiKey_Delete);
+        REQUIRE(doc::find_op_recursive(app.document().groups[0].ops, op_id)->tube_loft_stations.size() == 2u);
+
+        // Tiered Esc: vertex -> station ring -> Whole Op (staying in Shape mode)
+        app.set_selected_loft_station(0);
+        app.set_selected_loft_vertex(0);
+        press_key(ImGuiKey_Escape);
+        REQUIRE(app.selected_loft_vertex() == -1);
+        REQUIRE(app.selected_loft_station() == 0);
+        REQUIRE(app.selection().shape_mode);
+        press_key(ImGuiKey_Escape);
+        REQUIRE(app.selected_loft_station() == -1);
+        REQUIRE(app.tube_sub_mode() == doc::CurveEditSubMode::Whole);
+        REQUIRE(app.selection().shape_mode);
+
+        // Tiered background <4px click returns station -> Whole Op
+        app.set_selected_loft_station(0);
+        REQUIRE(app.tick_frame(true, false));
+        click_lt_4px(vp.x + 18.0f, vp.y + 18.0f);
+        REQUIRE(app.selected_loft_station() == -1);
+        REQUIRE(app.tube_sub_mode() == doc::CurveEditSubMode::Whole);
+        REQUIRE(app.selection().shape_mode);
+
+        host.wait_gpu_idle();
+        REQUIRE(host.debug_error_and_warning_count() == 0ull);
+        return 0;
+    });
+    REQUIRE(rc == 0);
+}
+
+

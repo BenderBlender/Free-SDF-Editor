@@ -543,7 +543,7 @@ bool parse_curve_json(const JsonVal& v, CsgOpNode& n) {
         else if (k == "sec_sides" && as_int(val, &iv)) n.tube_section_sides = static_cast<uint8_t>(std::clamp(iv, 3, 64));
         else if (k == "sec_round") as_float(val, &n.tube_section_round);
         else if (k == "sec_wall") as_float(val, &n.tube_section_wall_mm);
-        else if (k == "t_struct" && as_int(val, &iv)) n.tube_struct_mode = static_cast<TubeStructMode>(std::clamp(iv, 0, 2));
+        else if (k == "t_struct" && as_int(val, &iv)) n.tube_struct_mode = static_cast<TubeStructMode>(std::clamp(iv, 0, 3));
         else if (k == "coil_p") as_float(val, &n.tube_coil_pitch_mm);
         else if (k == "coil_r") as_float(val, &n.tube_coil_wire_r_mm);
         else if (k == "coil_flat" && as_int(val, &iv)) n.tube_coil_flat_ends = (iv != 0);
@@ -613,13 +613,51 @@ bool parse_curve_json(const JsonVal& v, CsgOpNode& n) {
                 }
                 n.tube_fittings.push_back(tf);
             }
+        } else if (k == "loft" && val.type == JsonVal::Type::Array) {
+            n.tube_loft_stations.clear();
+            for (const auto& sv : val.arr) {
+                if (sv.type != JsonVal::Type::Object) continue;
+                TubeLoftStation st{};
+                for (const auto& [sk, sval] : sv.obj) {
+                    if (sk == "u") as_float(sval, &st.u);
+                    else if (sk == "sx") as_float(sval, &st.scale_x);
+                    else if (sk == "sy") as_float(sval, &st.scale_y);
+                    else if (sk == "roll") as_float(sval, &st.roll_rad);
+                    else if (sk == "rnd") as_float(sval, &st.round_v);
+                    else if (sk == "v" && sval.type == JsonVal::Type::String) {
+                        std::istringstream iss(sval.str);
+                        float vx = 0.0f, vy = 0.0f, vr = 0.0f;
+                        while (iss >> vx >> vy >> vr) {
+                            if (st.verts.size() < kMaxLoftVerts) st.verts.push_back({vx, vy, vr});
+                        }
+                    }
+                }
+                if (n.tube_loft_stations.size() < kMaxLoftStations) {
+                    n.tube_loft_stations.push_back(std::move(st));
+                }
+            }
+            if (!n.tube_loft_stations.empty()) {
+                normalize_loft_stations(n, nullptr);
+            }
         }
     }
     return true;
 }
 
-void write_curve_json(std::string& out, const CsgOpNode& op) {
-    out += ", \"curve\": {\"is_3d\": " + std::to_string(op.curve_is_3d ? 1 : 0) +
+bool should_serialize_curve_json(const CsgOpNode& op) noexcept {
+    return !op.curve_points.empty() || !op.tube_fittings.empty() || op.tube_corrugation.enabled ||
+           op.tube_struct_mode != TubeStructMode::Solid || !op.tube_loft_stations.empty() ||
+           op.tube_section_wall_mm > 1e-4f || !op.tube_section_verts.empty() ||
+           !op.tube_section_holes.empty() || !op.tube_segment_profile.empty() ||
+           std::abs(op.tube_profile.bulge_amp_mm) > 1e-4f || op.tube_profile.taper_len_start_u > 1e-4f ||
+           op.tube_profile.taper_len_end_u > 1e-4f || op.tube_section != TubeSectionKind::Circle ||
+           !op.curve_is_3d || op.curve_mode != CurveInterpMode::BezierCubic || op.tube_cap_start != 0u ||
+           op.tube_cap_end != 0u || op.pipe_auto_joints || op.pipe_joint_kind != PipeJointKind::None ||
+           op.tube_bundle_layout >= 2u;
+}
+
+void write_curve_body_json(std::string& out, const CsgOpNode& op) {
+    out += "{\"is_3d\": " + std::to_string(op.curve_is_3d ? 1 : 0) +
            ", \"mode\": " + std::to_string(static_cast<int>(op.curve_mode)) +
            ", \"fillet\": " + fmt_float(op.pipe_fillet_mm) +
            ", \"size_mode\": " + std::to_string(static_cast<int>(op.tube_size_mode)) +
@@ -716,7 +754,29 @@ void write_curve_json(std::string& out, const CsgOpNode& op) {
                ", \"ra\": " + fmt_float(tf.radius_add_mm) + ", \"ch\": " + fmt_float(tf.chamfer_mm) +
                ", \"mat\": " + std::to_string(tf.material_override) + "}";
     }
+    if (!op.tube_loft_stations.empty()) {
+        out += "], \"loft\": [";
+        for (size_t i = 0; i < op.tube_loft_stations.size(); ++i) {
+            if (i > 0) out += ", ";
+            const auto& st = op.tube_loft_stations[i];
+            out += "{\"u\": " + fmt_float(st.u) + ", \"sx\": " + fmt_float(st.scale_x) +
+                   ", \"sy\": " + fmt_float(st.scale_y) + ", \"roll\": " + fmt_float(st.roll_rad) +
+                   ", \"rnd\": " + fmt_float(st.round_v) + ", \"v\": \"";
+            for (size_t vi = 0; vi < st.verts.size(); ++vi) {
+                if (vi > 0) out += " ";
+                out += fmt_float(st.verts[vi][0]) + " " +
+                       fmt_float(st.verts[vi][1]) + " " +
+                       fmt_float(st.verts[vi][2]);
+            }
+            out += "\"}";
+        }
+    }
     out += "]}";
+}
+
+void write_curve_json(std::string& out, const CsgOpNode& op) {
+    out += ", \"curve\": ";
+    write_curve_body_json(out, op);
 }
 
 bool parse_gear_json(const JsonVal& obj, GearParams& g) {
@@ -1026,8 +1086,13 @@ bool consume_csg_sequence(const std::vector<JsonVal>& arr, size_t& idx, uint32_t
     return true;
 }
 
+bool is_empty_ui_csg_folder(const CsgOpNode& n) noexcept {
+    return n.type == "group" && n.children.empty() && n.sub_n_raw == 0u;
+}
+
 void flatten_csg_for_mcsg(const std::vector<CsgOpNode>& nodes, std::vector<const CsgOpNode*>& out) {
     for (const auto& n : nodes) {
+        if (is_empty_ui_csg_folder(n)) continue;
         out.push_back(&n);
         if (!n.children.empty()) {
             flatten_csg_for_mcsg(n.children, out);
@@ -1038,6 +1103,7 @@ void flatten_csg_for_mcsg(const std::vector<CsgOpNode>& nodes, std::vector<const
 uint32_t count_subtree_nodes(const std::vector<CsgOpNode>& nodes) {
     uint32_t c = 0;
     for (const auto& n : nodes) {
+        if (is_empty_ui_csg_folder(n)) continue;
         c += 1u + count_subtree_nodes(n.children);
     }
     return c;
@@ -1137,6 +1203,15 @@ void write_mcsg_op(std::string& s, const CsgOpNode& op) {
         }
         s += "    \"pts\": \"" + pts + "\"\r\n";
     }
+    if (should_serialize_curve_json(op)) {
+        const bool legacy_bezier_only = (op.type == "bezier" && op.tube_struct_mode == TubeStructMode::Solid &&
+                                         op.tube_loft_stations.empty() && op.tube_fittings.empty());
+        if (!legacy_bezier_only) {
+            s += "    \"curve\": ";
+            write_curve_body_json(s, op);
+            s += "\r\n";
+        }
+    }
     s += "  }\r\n";
 }
 
@@ -1206,12 +1281,15 @@ bool validate_scene_document(const SceneDocument& doc, std::string* out_error) {
             if (!validate_op_recursive(op, node_ids, out_error)) return false;
         }
     }
+    std::unordered_map<uint32_t, const ObjectNode*> obj_by_id;
+    obj_by_id.reserve(doc.objects.size());
     for (const auto& o : doc.objects) {
         if (o.id == 0 || !node_ids.insert(o.id).second) {
             if (out_error) *out_error = "Duplicate or zero ObjectNode id";
             return false;
         }
-        if (!group_cids.contains(o.cid)) {
+        obj_by_id[o.id] = &o;
+        if (!o.is_folder() && !group_cids.contains(o.cid)) {
             if (out_error) *out_error = "ObjectNode '" + o.name + "' references missing cid=" + std::to_string(o.cid);
             return false;
         }
@@ -1220,6 +1298,28 @@ bool validate_scene_document(const SceneDocument& doc, std::string* out_error) {
         for (float v : o.transform.s) if (!std::isfinite(v) || v <= 0.0f) { if (out_error) *out_error = "Invalid obj scale"; return false; }
         for (float v : o.pivot_t) if (!std::isfinite(v)) { if (out_error) *out_error = "Non-finite obj pivot_t"; return false; }
         for (float v : o.pivot_r) if (!std::isfinite(v)) { if (out_error) *out_error = "Non-finite obj pivot_r"; return false; }
+    }
+    for (const auto& o : doc.objects) {
+        if (o.parent_id == 0u) continue;
+        std::unordered_set<uint32_t> seen;
+        seen.insert(o.id);
+        uint32_t cur_pid = o.parent_id;
+        while (cur_pid != 0u) {
+            auto it = obj_by_id.find(cur_pid);
+            if (it == obj_by_id.end()) {
+                if (out_error) *out_error = "ObjectNode '" + o.name + "' references missing parent_id=" + std::to_string(cur_pid);
+                return false;
+            }
+            if (!it->second->is_folder()) {
+                if (out_error) *out_error = "ObjectNode '" + o.name + "' parent_id=" + std::to_string(cur_pid) + " is not a folder";
+                return false;
+            }
+            if (!seen.insert(cur_pid).second) {
+                if (out_error) *out_error = "Cycle detected in ObjectNode parent_id chain";
+                return false;
+            }
+            cur_pid = it->second->parent_id;
+        }
     }
     return true;
 }
@@ -1365,7 +1465,10 @@ CodecResult parse_mcsg_or_sdfdoc(std::string_view text) {
                             doc.next_node_id = std::max(doc.next_node_id, o.id + 1u);
                         }
                     } else if (ok_k == "type") o.type = as_string(oval);
-                    else if (ok_k == "name") o.name = as_string(oval);
+                    else if (ok_k == "parent_id") {
+                        int32_t pid = 0;
+                        if (as_int(oval, &pid) && pid >= 0) o.parent_id = static_cast<uint32_t>(pid);
+                    } else if (ok_k == "name") o.name = as_string(oval);
                     else if (ok_k == "bone_id") o.bone_id = as_string(oval);
                     else if (ok_k == "cid") {
                         int32_t cid = 0;
@@ -1557,12 +1660,17 @@ std::string serialize_mcsg(const SceneDocument& doc) {
     }
     s += "]\r\n";
 
+    const ObjectHierarchyTable hierarchy = resolve_object_hierarchy(doc);
     s += "\"object\" :\r\n[\r\n";
+    size_t out_obj_idx = 0u;
     for (size_t oi = 0; oi < doc.objects.size(); ++oi) {
         const auto& o = doc.objects[oi];
+        if (o.is_folder()) continue;
+        const auto& rinfo = hierarchy[oi];
+        const auto& wtr = rinfo.world_trs;
         const auto cid_it = cid_to_mcsg_idx.find(o.cid);
         const uint32_t out_cid = (cid_it != cid_to_mcsg_idx.end()) ? cid_it->second : o.cid;
-        s += "  //" + std::to_string(oi) + "\r\n  {\r\n";
+        s += "  //" + std::to_string(out_obj_idx++) + "\r\n  {\r\n";
         s += "    \"type\": \"" + escape_json_str(o.type) + "\"\r\n";
         s += "    \"res\": \"" + std::to_string(o.res) + "\"\r\n";
         s += "    \"cid\": \"" + std::to_string(out_cid) + "\"\r\n";
@@ -1574,11 +1682,14 @@ std::string serialize_mcsg(const SceneDocument& doc) {
         for (const auto& ef : o.extra_fields) {
             s += "    \"" + escape_json_str(ef.key) + "\": \"" + escape_json_str(ef.value) + "\"\r\n";
         }
-        if (o.has_r || !is_identity_r(o.transform.r)) {
-            s += "    \"r\": \"" + fmt_vec<9>(o.transform.r) + "\"\r\n";
+        if (o.has_r || (rinfo.parent_id != 0u) || !is_identity_r(wtr.r)) {
+            s += "    \"r\": \"" + fmt_vec<9>(wtr.r) + "\"\r\n";
         }
-        s += "    \"t\": \"" + fmt_vec<3>(o.transform.t) + "\"\r\n";
-        if (o.has_s) s += "    \"s\": \"" + fmt_vec<3>(o.transform.s) + "\"\r\n";
+        s += "    \"t\": \"" + fmt_vec<3>(wtr.t) + "\"\r\n";
+        if (o.has_s || (rinfo.parent_id != 0u) || std::abs(wtr.s[0] - 1.0f) > 1e-5f ||
+            std::abs(wtr.s[1] - 1.0f) > 1e-5f || std::abs(wtr.s[2] - 1.0f) > 1e-5f) {
+            s += "    \"s\": \"" + fmt_vec<3>(wtr.s) + "\"\r\n";
+        }
         s += "  }\r\n";
     }
     s += "]\r\n";
@@ -1694,14 +1805,7 @@ std::string serialize_sdfdoc(const SceneDocument& doc) {
         if (op.has_array && op.array.mode != ArrayMode::None) {
             write_array_json(out, op.array);
         }
-        if (!op.curve_points.empty() || !op.tube_fittings.empty() || op.tube_corrugation.enabled ||
-            op.tube_struct_mode != TubeStructMode::Solid || op.tube_section_wall_mm > 1e-4f ||
-            !op.tube_section_verts.empty() || !op.tube_section_holes.empty() || !op.tube_segment_profile.empty() ||
-            std::abs(op.tube_profile.bulge_amp_mm) > 1e-4f || op.tube_profile.taper_len_start_u > 1e-4f ||
-            op.tube_profile.taper_len_end_u > 1e-4f || op.tube_section != TubeSectionKind::Circle ||
-            !op.curve_is_3d || op.curve_mode != CurveInterpMode::BezierCubic || op.tube_cap_start != 0u ||
-            op.tube_cap_end != 0u || op.pipe_auto_joints || op.pipe_joint_kind != PipeJointKind::None ||
-            op.tube_bundle_layout >= 2u) {
+        if (should_serialize_curve_json(op)) {
             write_curve_json(out, op);
         }
         if (op.type == "gear") {
@@ -1783,6 +1887,7 @@ std::string serialize_sdfdoc(const SceneDocument& doc) {
              ", \"locked\": " + std::string(o.locked ? "1" : "0") +
              ", \"t\": \"" + fmt_vec<3>(o.transform.t) + "\", \"r\": \"" + fmt_vec<9>(o.transform.r) +
              "\", \"s\": \"" + fmt_vec<3>(o.transform.s) + "\"";
+        if (o.parent_id != 0u) s += ", \"parent_id\": " + std::to_string(o.parent_id);
         if (o.has_pivot_t) s += ", \"pivot_t\": \"" + fmt_vec<3>(o.pivot_t) + "\"";
         if (o.has_pivot_r) s += ", \"pivot_r\": \"" + fmt_vec<9>(o.pivot_r) + "\"";
         if (o.has_array && o.array.mode != ArrayMode::None) write_array_json(s, o.array);

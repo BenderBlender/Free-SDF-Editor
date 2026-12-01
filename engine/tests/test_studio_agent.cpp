@@ -1,3 +1,4 @@
+#include <catch2/catch_approx.hpp>
 #include <catch2/catch_test_macros.hpp>
 
 #include "agent/agent_json.h"
@@ -485,4 +486,68 @@ TEST_CASE("AgentSession Lazy GPU Render (Shaded + PathRender OIDN) & Live Hot-Re
     REQUIRE(cres.i64("http_status") == 409);
 
     srv.stop();
+}
+
+TEST_CASE("P-043 Direct Agent Folder Hierarchy, World Transform Composition & QA", "[studio_agent][p043]") {
+    using namespace sdf_studio::agent;
+
+    AgentSession sess;
+    sess.set_workspace_root(std::filesystem::current_path());
+    const auto doc_path = std::filesystem::path(".work/tmp/test_p043_agent_hierarchy.sdfdoc");
+    std::error_code ec;
+    std::filesystem::remove(doc_path, ec);
+
+    JsonValue cr = JsonValue::object();
+    cr.set("path", JsonValue::string(doc_path.generic_string()));
+    cr.set("preset", JsonValue::string("blank"));
+    cr.set("empty", JsonValue::boolean(true));
+    cr.set("z_up", JsonValue::boolean(false));
+    REQUIRE(sess.dispatch("studio_doc_create", cr).flag("ok"));
+
+    JsonValue ops = JsonValue::array();
+    {
+        JsonValue f = JsonValue::object();
+        f.set("action", JsonValue::string("create_folder"));
+        f.set("client_id", JsonValue::string("fld_arm"));
+        f.set("name", JsonValue::string("ArmFolder"));
+        f.set("pos_yup", JsonValue::vec3({20.0f, 10.0f, 0.0f}));
+        f.set("obj_scale", JsonValue::vec3({2.0f, 2.0f, 2.0f}));
+        ops.push(std::move(f));
+    }
+    {
+        JsonValue s = JsonValue::object();
+        s.set("action", JsonValue::string("create_object"));
+        s.set("client_id", JsonValue::string("part_a"));
+        s.set("name", JsonValue::string("Forearm"));
+        s.set("primitive", JsonValue::string("cube"));
+        s.set("parent_ref", JsonValue::string("fld_arm"));
+        s.set("pos_yup", JsonValue::vec3({30.0f, 10.0f, 0.0f})); // world_yup -> stored as local +5 inside 2x scaled folder!
+        s.set("size_mm", JsonValue::vec3({8.0f, 8.0f, 8.0f}));
+        ops.push(std::move(s));
+    }
+    JsonValue batch = JsonValue::object();
+    batch.set("path", JsonValue::string(doc_path.generic_string()));
+    batch.set("operations", std::move(ops));
+    const auto bres = sess.dispatch("studio_apply_ops", batch);
+    INFO(dump_json(bres, true));
+    REQUIRE(bres.flag("ok"));
+    REQUIRE(bres.get("id_map")->u32("fld_arm") > 0u);
+    REQUIRE(bres.get("id_map")->u32("part_a") > 0u);
+
+    JsonValue insp = JsonValue::object();
+    insp.set("path", JsonValue::string(doc_path.generic_string()));
+    const auto ires = sess.dispatch("studio_doc_open_inspect", insp);
+    REQUIRE(ires.flag("ok"));
+    REQUIRE(ires.get("objects")->arr.size() == 2u);
+    const auto& part = ires.get("objects")->arr[1];
+    REQUIRE(part.flag("is_folder") == false);
+    REQUIRE(part.u32("parent_id") == bres.get("id_map")->u32("fld_arm"));
+    REQUIRE(part.get("pos_yup")->arr[0].as_float() == Catch::Approx(30.0f).margin(0.05f));
+    REQUIRE(part.get("local_pos_yup")->arr[0].as_float() == Catch::Approx(5.0f).margin(0.05f));
+
+    JsonValue qreq = JsonValue::object();
+    qreq.set("path", JsonValue::string(doc_path.generic_string()));
+    const auto qres = sess.dispatch("studio_qa", qreq);
+    INFO(dump_json(qres, true));
+    REQUIRE(qres.flag("ok"));
 }

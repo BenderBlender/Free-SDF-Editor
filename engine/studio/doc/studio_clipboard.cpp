@@ -17,6 +17,8 @@
 #include <cstdlib>
 #include <cstring>
 #include <sstream>
+#include <unordered_map>
+#include <unordered_set>
 
 namespace sdf_studio::doc {
 
@@ -232,19 +234,81 @@ void StudioClipboard::clear() noexcept {
     last_serialized_.clear();
 }
 
-bool StudioClipboard::copy_object(const SceneDocument& doc, uint32_t object_id, bool is_cut) {
-    const ObjectNode* obj = find_object(doc, object_id);
-    if (!obj) return false;
-    const GroupDef* grp = find_group_by_cid(doc, obj->cid);
-    if (!grp) return false;
+bool StudioClipboard::copy_objects(const SceneDocument& doc, const std::vector<uint32_t>& object_ids, bool is_cut) {
+    const std::vector<uint32_t> roots = filter_object_selection_roots(doc, object_ids);
+    if (roots.empty()) return false;
+
+    std::unordered_set<uint32_t> included_ids;
+    for (uint32_t rid : roots) {
+        const auto sub = collect_object_subtree_ids(doc, rid);
+        included_ids.insert(sub.begin(), sub.end());
+    }
+    if (included_ids.empty()) return false;
 
     ClipboardPayload next{};
     next.kind = ClipboardPayload::Kind::Objects;
+    next.was_cut = is_cut;
+    next.paste_repeat_count = 0;
+
+    std::unordered_set<uint32_t> added_cids;
+    for (const auto& obj : doc.objects) {
+        if (!included_ids.contains(obj.id)) continue;
+        ObjectNode co = obj;
+        if (co.parent_id != 0u && !included_ids.contains(co.parent_id)) {
+            co.transform = effective_object_world_transform(doc, obj.id);
+            co.has_t = co.has_r = co.has_s = true;
+            co.parent_id = 0u;
+        }
+        if (!co.is_folder()) {
+            const GroupDef* grp = find_group_by_cid(doc, co.cid);
+            if (!grp) continue;
+            if (added_cids.insert(co.cid).second) {
+                next.referenced_groups.push_back(*grp);
+            }
+        } else {
+            co.cid = 0u;
+        }
+        next.objects.push_back(std::move(co));
+    }
+    if (next.objects.empty()) return false;
+
+    const ObjectNode* primary = find_object(doc, roots[0]);
+    next.source_object_id = primary ? primary->id : next.objects[0].id;
+    next.source_group_id = (primary && !primary->is_folder()) ? primary->cid : next.objects[0].cid;
+    next.source_obj_transform = next.objects[0].transform;
+
+    payload_ = std::move(next);
+    last_serialized_ = serialize_payload(payload_);
+    if (use_os_clipboard_) {
+        write_os_clipboard_text(last_serialized_);
+    }
+    return true;
+}
+
+bool StudioClipboard::copy_object(const SceneDocument& doc, uint32_t object_id, bool is_cut) {
+    return copy_objects(doc, {object_id}, is_cut);
+}
+
+bool StudioClipboard::copy_ops(const SceneDocument& doc, uint32_t object_id, const std::vector<uint32_t>& op_ids, bool is_cut) {
+    const ObjectNode* obj = find_object(doc, object_id);
+    if (!obj || obj->is_folder()) return false;
+    const GroupDef* grp = find_group_by_cid(doc, obj->cid);
+    if (!grp) return false;
+
+    const std::vector<uint32_t> roots = filter_op_selection_roots(grp->ops, op_ids);
+    if (roots.empty()) return false;
+
+    ClipboardPayload next{};
+    next.kind = ClipboardPayload::Kind::CsgOps;
     next.source_object_id = obj->id;
     next.source_group_id = obj->cid;
-    next.source_obj_transform = obj->transform;
-    next.objects.push_back(*obj);
-    next.referenced_groups.push_back(*grp);
+    next.source_obj_transform = effective_object_world_transform(doc, obj->id);
+    for (uint32_t oid : roots) {
+        if (const CsgOpNode* op = find_op_recursive(grp->ops, oid)) {
+            next.ops.push_back(*op);
+        }
+    }
+    if (next.ops.empty()) return false;
     next.was_cut = is_cut;
     next.paste_repeat_count = 0;
 
@@ -257,28 +321,7 @@ bool StudioClipboard::copy_object(const SceneDocument& doc, uint32_t object_id, 
 }
 
 bool StudioClipboard::copy_op(const SceneDocument& doc, uint32_t object_id, uint32_t op_id, bool is_cut) {
-    const ObjectNode* obj = find_object(doc, object_id);
-    if (!obj) return false;
-    const GroupDef* grp = find_group_by_cid(doc, obj->cid);
-    if (!grp) return false;
-    const CsgOpNode* op = find_op_recursive(grp->ops, op_id);
-    if (!op) return false;
-
-    ClipboardPayload next{};
-    next.kind = ClipboardPayload::Kind::CsgOps;
-    next.source_object_id = obj->id;
-    next.source_group_id = obj->cid;
-    next.source_obj_transform = effective_object_transform(*obj);
-    next.ops.push_back(*op);
-    next.was_cut = is_cut;
-    next.paste_repeat_count = 0;
-
-    payload_ = std::move(next);
-    last_serialized_ = serialize_payload(payload_);
-    if (use_os_clipboard_) {
-        write_os_clipboard_text(last_serialized_);
-    }
-    return true;
+    return copy_ops(doc, object_id, {op_id}, is_cut);
 }
 
 std::string StudioClipboard::serialize_payload(const ClipboardPayload& p) {
@@ -373,7 +416,9 @@ bool StudioClipboard::deserialize_payload(std::string_view text, ClipboardPayloa
     }
 
     if (parsed.kind == ClipboardPayload::Kind::Objects) {
-        if (cr.doc.objects.empty() || cr.doc.groups.empty()) {
+        const bool all_folders = !cr.doc.objects.empty() && std::all_of(
+            cr.doc.objects.begin(), cr.doc.objects.end(), [](const ObjectNode& o) { return o.is_folder(); });
+        if (cr.doc.objects.empty() || (!all_folders && cr.doc.groups.empty())) {
             if (out_error) *out_error = "Clipboard Objects payload is empty";
             return false;
         }
@@ -417,72 +462,113 @@ bool StudioClipboard::apply_payload_paste(ClipboardPayload& active,
     }
 
     if (active.kind == ClipboardPayload::Kind::Objects) {
-        const ObjectNode& src_obj = active.objects[0];
-        ObjectNode copy = src_obj;
-        copy.id = doc.allocate_id();
-        const std::string base_name = strip_copy_suffix(copy.name.empty() ? "Object" : copy.name);
+        std::unordered_map<uint32_t, uint32_t> obj_id_remap;
+        obj_id_remap.reserve(active.objects.size());
+        for (const auto& src_obj : active.objects) {
+            obj_id_remap[src_obj.id] = doc.allocate_id();
+        }
+        std::unordered_map<uint32_t, const GroupDef*> src_grp_by_cid;
+        for (const auto& rg : active.referenced_groups) {
+            src_grp_by_cid[rg.cid] = &rg;
+        }
+        std::unordered_map<uint32_t, uint32_t> new_cid_map;
+        std::vector<uint32_t> pasted_roots;
+        std::vector<uint32_t> pasted_all;
+        for (const auto& src_obj : active.objects) {
+            ObjectNode copy = src_obj;
+            copy.id = obj_id_remap[src_obj.id];
+            const bool is_root = (src_obj.parent_id == 0u || !obj_id_remap.contains(src_obj.parent_id));
+            copy.parent_id = is_root ? 0u : obj_id_remap[src_obj.parent_id];
 
-        if (as_instance) {
-            const uint32_t target_cid = active.source_group_id;
-            if (find_group_by_cid(doc, target_cid) != nullptr) {
-                copy.cid = target_cid;
-                copy.name = base_name + " Inst";
+            const std::string base_name = strip_copy_suffix(copy.name.empty() ? (copy.is_folder() ? "Folder" : "Object") : copy.name);
+            if (copy.is_folder()) {
+                copy.cid = 0u;
+                if (is_root) copy.name = base_name + " Copy";
+            } else if (as_instance) {
+                const uint32_t target_cid = src_obj.cid;
+                if (find_group_by_cid(doc, target_cid) != nullptr) {
+                    copy.cid = target_cid;
+                    copy.name = base_name + " Inst";
+                } else {
+                    auto it_mapped = new_cid_map.find(src_obj.cid);
+                    if (it_mapped != new_cid_map.end()) {
+                        copy.cid = it_mapped->second;
+                        copy.name = base_name + " Inst";
+                    } else {
+                        const auto git = src_grp_by_cid.find(src_obj.cid);
+                        const GroupDef* src_grp = (git != src_grp_by_cid.end())
+                            ? git->second
+                            : (!active.referenced_groups.empty() ? &active.referenced_groups[0] : nullptr);
+                        if (!src_grp) return false;
+                        GroupDef new_grp = *src_grp;
+                        new_grp.id = doc.allocate_id();
+                        new_grp.cid = allocate_unique_cid(doc);
+                        for (auto& op : new_grp.ops) reallocate_op_ids(doc, op);
+                        new_cid_map[src_obj.cid] = new_grp.cid;
+                        copy.cid = new_grp.cid;
+                        copy.name = base_name + " Copy";
+                        doc.groups.push_back(std::move(new_grp));
+                    }
+                }
             } else {
-                // Fallback: если последний носитель cid уже удалён (Cut), восстанавливаем GroupDef!
-                if (active.referenced_groups.empty()) return false;
-                GroupDef new_grp = active.referenced_groups[0];
-                new_grp.id = doc.allocate_id();
-                new_grp.cid = allocate_unique_cid(doc);
-                for (auto& op : new_grp.ops) {
-                    reallocate_op_ids(doc, op);
+                auto it_mapped = new_cid_map.find(src_obj.cid);
+                if (it_mapped != new_cid_map.end()) {
+                    copy.cid = it_mapped->second;
+                } else {
+                    const auto git = src_grp_by_cid.find(src_obj.cid);
+                    const GroupDef* src_grp = (git != src_grp_by_cid.end())
+                        ? git->second
+                        : (!active.referenced_groups.empty() ? &active.referenced_groups[0] : nullptr);
+                    if (!src_grp) return false;
+                    GroupDef new_grp = *src_grp;
+                    new_grp.id = doc.allocate_id();
+                    new_grp.cid = allocate_unique_cid(doc);
+                    if (!new_grp.name.empty()) {
+                        new_grp.name = strip_copy_suffix(new_grp.name) + " Copy";
+                    }
+                    for (auto& op : new_grp.ops) reallocate_op_ids(doc, op);
+                    new_cid_map[src_obj.cid] = new_grp.cid;
+                    copy.cid = new_grp.cid;
+                    doc.groups.push_back(std::move(new_grp));
                 }
-                copy.cid = new_grp.cid;
-                copy.name = base_name + " Copy";
-                doc.groups.push_back(std::move(new_grp));
-            }
-        } else {
-            if (active.referenced_groups.empty()) return false;
-            const GroupDef* src_grp = &active.referenced_groups[0];
-            for (const auto& rg : active.referenced_groups) {
-                if (rg.cid == src_obj.cid) {
-                    src_grp = &rg;
-                    break;
+                if (is_root || active.objects.size() == 1u) {
+                    copy.name = base_name + " Copy";
                 }
             }
-            GroupDef new_grp = *src_grp;
-            new_grp.id = doc.allocate_id();
-            new_grp.cid = allocate_unique_cid(doc);
-            if (!new_grp.name.empty()) {
-                new_grp.name = strip_copy_suffix(new_grp.name) + " Copy";
+
+            if (is_root) {
+                copy.transform.t[0] += 12.0f * shift_step;
+                copy.has_t = true;
+                pasted_roots.push_back(copy.id);
             }
-            for (auto& op : new_grp.ops) {
-                reallocate_op_ids(doc, op);
-            }
-            copy.cid = new_grp.cid;
-            copy.name = base_name + " Copy";
-            doc.groups.push_back(std::move(new_grp));
+            pasted_all.push_back(copy.id);
+            doc.objects.push_back(std::move(copy));
         }
 
-        copy.transform.t[0] += 12.0f * shift_step;
-        copy.has_t = true;
-        const uint32_t pasted_id = copy.id;
-        doc.objects.push_back(std::move(copy));
-
-        sel.object_id = pasted_id;
+        if (pasted_roots.empty()) pasted_roots = pasted_all;
+        sel.object_id = pasted_roots.back();
+        sel.selected_object_ids = pasted_roots;
         sel.op_id = 0u;
+        sel.selected_op_ids.clear();
         sel.shape_mode = false;
         sel.mirror_x_side = false;
         sel.mirror_copy_mask = 0u;
+        normalize_selection(doc, sel);
         if (out_status) {
-            *out_status = as_instance ? "Pasted Object Instance" : "Pasted Unique Object";
+            *out_status = (pasted_roots.size() > 1u)
+                ? ("Pasted " + std::to_string(pasted_roots.size()) + " Objects")
+                : (as_instance ? "Pasted Object Instance" : "Pasted Unique Object");
         }
         return true;
     }
 
     // Kind::CsgOps
     ObjectNode* dst_obj = find_object(doc, sel.object_id);
-    if (!dst_obj && !doc.objects.empty()) {
-        dst_obj = &doc.objects[0];
+    if (dst_obj && dst_obj->is_folder()) dst_obj = nullptr;
+    if (!dst_obj) {
+        for (auto& cand : doc.objects) {
+            if (!cand.is_folder()) { dst_obj = &cand; break; }
+        }
     }
     if (!dst_obj) {
         if (out_status) *out_status = "No target object for Paste";
@@ -494,28 +580,40 @@ bool StudioClipboard::apply_payload_paste(ClipboardPayload& active,
         return false;
     }
 
-    CsgOpNode op_copy = active.ops[0];
-    reallocate_op_ids(doc, op_copy);
-    add_copy_suffix(op_copy);
-    if (!preserve_local) {
-        remap_op_tree_transform(active.source_obj_transform, effective_object_transform(*dst_obj), op_copy);
-    }
-    if (shift_step > 0.0f) {
-        shift_op_tree_x(op_copy, 4.0f * shift_step);
-    }
+    const TransformTrs dst_world_tr = effective_object_world_transform(doc, dst_obj->id);
+    uint32_t insert_after = sel.op_id;
+    std::vector<uint32_t> pasted_op_ids;
+    for (const auto& src_op : active.ops) {
+        CsgOpNode op_copy = src_op;
+        reallocate_op_ids(doc, op_copy);
+        add_copy_suffix(op_copy);
+        if (!preserve_local) {
+            remap_op_tree_transform(active.source_obj_transform, dst_world_tr, op_copy);
+        }
+        if (shift_step > 0.0f) {
+            shift_op_tree_x(op_copy, 4.0f * shift_step);
+        }
 
-    const uint32_t pasted_op_id = op_copy.id;
-    if (!insert_op_after_recursive(dst_grp->ops, sel.op_id, op_copy)) {
-        dst_grp->ops.push_back(std::move(op_copy));
+        const uint32_t pasted_op_id = op_copy.id;
+        if (!insert_op_after_recursive(dst_grp->ops, insert_after, op_copy)) {
+            dst_grp->ops.push_back(std::move(op_copy));
+        }
+        insert_after = pasted_op_id;
+        pasted_op_ids.push_back(pasted_op_id);
     }
 
     sel.object_id = dst_obj->id;
-    sel.op_id = pasted_op_id;
+    sel.selected_object_ids = {dst_obj->id};
+    sel.op_id = pasted_op_ids.back();
+    sel.selected_op_ids = pasted_op_ids;
     sel.shape_mode = true;
     sel.mirror_x_side = false;
     sel.mirror_copy_mask = 0u;
+    normalize_selection(doc, sel);
     if (out_status) {
-        *out_status = "Pasted CSG Op";
+        *out_status = (pasted_op_ids.size() > 1u)
+            ? ("Pasted " + std::to_string(pasted_op_ids.size()) + " CSG Ops")
+            : "Pasted CSG Op";
     }
     return true;
 }
